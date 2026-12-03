@@ -8,7 +8,7 @@ use solana_program_option::COption;
 use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
-use solana_rpc_client_api::config::RpcTransactionConfig;
+use solana_rpc_client_api::config::{RpcSendTransactionConfig, RpcTransactionConfig};
 use solana_sdk_ids::sysvar;
 use solana_signature::Signature;
 use solana_signer::Signer;
@@ -492,7 +492,18 @@ impl SolanaBridgeClient {
                     recent_blockhash,
                 );
 
-                let signature = client.send_and_confirm_transaction(&transaction).await?;
+                let commitment = client.commitment();
+                let signature = client
+                    .send_and_confirm_transaction_with_config(
+                        &transaction,
+                        commitment,
+                        RpcSendTransactionConfig {
+                            preflight_commitment: Some(commitment.commitment),
+                            max_retries: self.max_retries,
+                            ..RpcSendTransactionConfig::default()
+                        },
+                    )
+                    .await?;
                 Ok(signature)
             }
         }

@@ -2760,6 +2760,7 @@ fn omni_connector(network: Network, cli_config: CliConfig) -> OmniConnector {
             combined_config.fogo_public_key.as_deref(),
             combined_config.dry_run,
         ))
+        .max_retries(Some(5))
         .build()
         .unwrap();
 

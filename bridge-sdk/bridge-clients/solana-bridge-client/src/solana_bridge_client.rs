@@ -132,6 +132,10 @@ pub struct SolanaBridgeClient {
     wormhole_core: Option<Pubkey>,
     wormhole_post_message_shim_program_id: Option<Pubkey>,
     signer: Option<SvmSigner>,
+    /// `sendTransaction` `maxRetries`; `None` leaves it to the node. FOGO rejects `None` (sent as `null`).
+    #[cfg(feature = "client")]
+    #[builder(default)]
+    max_retries: Option<usize>,
 }
 
 impl SolanaBridgeClient {
