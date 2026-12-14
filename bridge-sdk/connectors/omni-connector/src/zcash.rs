@@ -13,7 +13,7 @@ use pczt::roles::{
 use sha2::Digest;
 use std::str::FromStr;
 use std::sync::OnceLock;
-use utxo_utils::address::{Network, UTXOAddress};
+use utxo_utils::address::Network;
 use utxo_utils::InputPoint;
 use zcash_primitives::transaction::components::orchard::bundle_version_for_branch;
 use zcash_primitives::transaction::fees::zip317;
@@ -419,14 +419,7 @@ impl OmniConnector {
             .utxo_bridge_client(ChainKind::Zcash)?
             .get_current_height()
             .await?;
-
-        let expiry_delta = self
-            .near_bridge_client()?
-            .get_expiry_height_gap(ChainKind::Zcash)
-            .await?;
-        let expiry_height = BlockHeight::from_u32(current_height.try_into().unwrap_or(u32::MAX))
-            + expiry_delta
-            + expiry_delta / 2;
+        let expiry_height = self.withdraw_expiry_height(current_height).await?;
 
         let memo_bytes = parse_memo_bytes(memo)?;
 
@@ -444,6 +437,16 @@ impl OmniConnector {
             .await?;
 
         Ok((res, expiry_height.into()))
+    }
+
+    /// Expiry height for a withdrawal bundle built at `current_height`: the middle of
+    /// the `[gap, 2 * gap]` window the connector accepts above its last block height.
+    async fn withdraw_expiry_height(&self, current_height: u64) -> Result<BlockHeight> {
+        let expiry_delta = self
+            .near_bridge_client()?
+            .get_expiry_height_gap(ChainKind::Zcash)
+            .await?;
+        Ok(to_block_height(current_height) + expiry_delta + expiry_delta / 2)
     }
 
     /// `expiry_height` and `fee` must match the transaction the contract will
@@ -690,69 +693,87 @@ impl OmniConnector {
         })
     }
 
-    /// Internal helper to regenerate an Orchard bundle for an existing pending transaction.
-    /// Returns (`bundle_bytes_hex`, `expiry_height`).
-    async fn regenerate_orchard_bundle(
+    /// Builds the `chain_specific_data` for an RBF of a pending Zcash withdrawal.
+    ///
+    /// The connector only lets a Zcash RBF bump the expiry height: the transparent
+    /// outputs, the Orchard output (recipient and amount) and therefore the fee must
+    /// stay as in the original transaction. It does not carry the original Orchard
+    /// bundle over, so a shielded withdrawal needs a fresh bundle built for the new
+    /// expiry height; its recipient, amount and memo are recovered from the original
+    /// signed transaction with the bridge's all-zero OVK.
+    ///
+    /// Returns `None` for a transparent withdrawal: the connector then picks the new
+    /// expiry height itself.
+    pub async fn build_zcash_rbf_chain_specific_data(
         &self,
-        btc_tx_hash: String,
-        memo: Option<String>,
-    ) -> Result<(String, u32)> {
+        btc_tx_hash: &str,
+    ) -> Result<Option<ChainSpecificData>> {
         let near_bridge_client = self.near_bridge_client()?;
-
-        // Get the pending transaction info
-        let btc_pending_info = near_bridge_client
-            .get_btc_pending_info(ChainKind::Zcash, btc_tx_hash)
+        let pending_info = near_bridge_client
+            .get_btc_pending_info(ChainKind::Zcash, btc_tx_hash.to_string())
             .await?;
 
-        // Extract recipient address from pending info
-        // The recipient is stored in the PSBT recipient_address field
-        let recipient = btc_pending_info
-            .tx_bytes_with_sign
-            .as_ref()
+        let tx_bytes = pending_info.tx_bytes_with_sign.as_ref().ok_or_else(|| {
+            BridgeSdkError::InvalidArgument(format!(
+                "Pending Zcash transaction {btc_tx_hash} is not signed yet"
+            ))
+        })?;
+        // V5/V6 transactions carry their own consensus branch id; the argument is
+        // only used for older formats.
+        let original_tx =
+            zcash_primitives::transaction::Transaction::read(tx_bytes.as_slice(), BranchId::Nu5)
+                .map_err(|err| {
+                    BridgeSdkError::ZCashOrchardBundleError(format!(
+                        "Failed to parse pending Zcash transaction: {err}"
+                    ))
+                })?;
+
+        let Some(original_bundle) = original_tx
+            .ironwood_bundle()
+            .or_else(|| original_tx.orchard_bundle())
+        else {
+            return Ok(None);
+        };
+
+        let (note, recipient, memo) = original_bundle
+            .recover_output_with_ovk(0, &orchard::keys::OutgoingViewingKey::from([0u8; 32]))
             .ok_or_else(|| {
-                BridgeSdkError::InvalidArgument(
-                    "Pending transaction has no signed tx bytes".to_string(),
+                BridgeSdkError::ZCashOrchardBundleError(
+                    "Failed to recover the Orchard output of the pending transaction".to_string(),
                 )
             })?;
+        let memo_bytes = MemoBytes::from_bytes(&memo).map_err(|err| {
+            BridgeSdkError::ZCashOrchardBundleError(format!(
+                "Invalid memo in the pending transaction: {err:?}"
+            ))
+        })?;
 
-        // Parse the pending PSBT to get the recipient address
-        // For Zcash, the recipient is stored in the serialized PSBT
-        let _psbt_hex = hex::encode(recipient);
+        // The bundle builder supports a single transparent (change) output, which is
+        // also all the SDK puts into a shielded withdrawal.
+        let tx_out_change = match original_tx
+            .transparent_bundle()
+            .map(|bundle| bundle.vout.as_slice())
+            .unwrap_or_default()
+        {
+            [] => None,
+            [out] => Some(TxOut {
+                value: bitcoin::Amount::from_sat(out.value().into_u64()),
+                script_pubkey: bitcoin::ScriptBuf::from_bytes(out.script_pubkey().0 .0.clone()),
+            }),
+            outs => {
+                return Err(BridgeSdkError::ZCashOrchardBundleError(format!(
+                    "Expected at most one transparent output in a shielded withdrawal, got {}",
+                    outs.len()
+                )))
+            }
+        };
 
-        // Get recipient from contract view call
-        let endpoint = near_bridge_client.endpoint()?;
-        let zcash_connector = near_bridge_client.utxo_chain_connector(ChainKind::Zcash)?;
-
-        let response = near_rpc_client::view(
-            endpoint,
-            near_rpc_client::ViewRequest {
-                contract_account_id: zcash_connector,
-                method_name: "get_btc_pending_recipient".to_string(),
-                args: serde_json::json!({
-                    "btc_pending_id": btc_pending_info.btc_pending_id
-                }),
-            },
-        )
-        .await?;
-
-        let recipient: String = serde_json::from_slice(&response)?;
-
-        // Calculate the orchard amount (what the user receives after fees)
-        let orchard_amount = btc_pending_info
-            .actual_received_amount
-            .try_into()
-            .map_err(|e| BridgeSdkError::UnknownError(format!("Amount conversion error: {e}")))?;
-
-        // Convert vutxos to input points
-        let input_points: Vec<InputPoint> = btc_pending_info
+        let input_points = pending_info
             .vutxos
             .iter()
             .map(|vutxo| {
-                let utxo = match vutxo {
-                    VUTXO::Current(u) => u.clone(),
-                };
+                let VUTXO::Current(utxo) = vutxo;
                 let (txid, vout) = parse_utxo_path(&utxo.path)?;
-
                 Ok(InputPoint {
                     out_point: OutPoint { txid, vout },
                     utxo: utxo_utils::UTXO {
@@ -765,111 +786,58 @@ impl OmniConnector {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        // Calculate change output if needed
-        let utxo_balance: u64 = btc_pending_info
-            .vutxos
-            .iter()
-            .map(|vutxo| match vutxo {
-                VUTXO::Current(u) => u.balance,
-            })
-            .sum();
+        let gas_fee = u64::try_from(pending_info.gas_fee).map_err(|_| {
+            BridgeSdkError::InvalidArgument("Pending gas_fee overflows u64".to_string())
+        })?;
 
-        let change_amount = calculate_change_amount(
-            utxo_balance,
-            orchard_amount,
-            btc_pending_info.gas_fee.try_into().unwrap_or(u64::MAX),
-        );
+        let current_height = self
+            .utxo_bridge_client(ChainKind::Zcash)?
+            .get_current_height()
+            .await?;
+        // The connector rejects an RBF that does not raise the expiry height.
+        let expiry_height = self
+            .withdraw_expiry_height(current_height)
+            .await?
+            .max(original_tx.expiry_height() + 1);
 
-        let tx_out_change = if change_amount > 0 {
-            let change_address = near_bridge_client
-                .get_change_address(ChainKind::Zcash)
-                .await?;
-            let change_address = UTXOAddress::parse(
-                &change_address,
-                ChainKind::Zcash,
-                self.network()?,
-            )
-            .map_err(|e| {
-                BridgeSdkError::ContractConfigurationError(format!("Invalid change address: {e}"))
-            })?;
-            let change_script_pubkey = change_address.script_pubkey().map_err(|e| {
-                BridgeSdkError::ContractConfigurationError(format!(
-                    "Failed to get script pubkey: {e}"
-                ))
-            })?;
-
-            Some(TxOut {
-                value: bitcoin::Amount::from_sat(change_amount),
-                script_pubkey: change_script_pubkey,
-            })
-        } else {
-            None
-        };
-
-        // The original memo is not stored in pending-info, so callers that
-        // need memo preservation during RBF must provide the same memo again.
-        let (bundle_bytes, expiry_height) = self
-            .get_orchard_raw_with_memo(
+        let bundle_bytes = self
+            .build_orchard_bundle(
                 recipient,
-                orchard_amount,
+                note.value().inner(),
                 input_points,
                 tx_out_change.as_ref(),
-                memo,
+                memo_bytes,
+                current_height,
+                expiry_height,
+                OrchardFee::Fixed(gas_fee),
             )
             .await?;
 
-        Ok((hex::encode(bundle_bytes), expiry_height))
+        Ok(Some(ChainSpecificData {
+            orchard_bundle_bytes: bundle_bytes.into(),
+            expiry_height: expiry_height.into(),
+        }))
     }
 
-    /// Regenerates the Orchard bundle for a pending Zcash transaction and submits
-    /// an RBF transaction with the new bundle.
-    ///
-    /// This function does NOT change any transaction parameters (fee, amount, recipient).
-    /// It only regenerates the zero-knowledge proof and submits a replacement transaction.
-    ///
-    /// Use this when:
-    /// - The original bundle's expiry height has passed
-    /// - The original proof was rejected for some reason
-    /// - You need to refresh the bundle without changing withdrawal parameters
-    ///
-    /// This regenerates the bundle without a memo. If the original withdrawal
-    /// used a memo, use [`rbf_update_orchard_bundle_with_memo`] and pass the
-    /// same memo again.
-    pub async fn rbf_update_orchard_bundle(
+    /// RBFs a pending Zcash withdrawal by bumping its expiry height, keeping the fee,
+    /// the outputs and (for a shielded withdrawal) the Orchard recipient, amount and
+    /// memo. Use it when the original transaction expired before it was mined.
+    pub async fn near_zcash_rbf_bump_expiry(
         &self,
         btc_tx_hash: String,
         transaction_options: TransactionOptions,
     ) -> Result<CryptoHash> {
-        self.rbf_update_orchard_bundle_with_memo(btc_tx_hash, transaction_options, None)
-            .await
-    }
-
-    /// Regenerates the Orchard bundle for a pending Zcash transaction with an
-    /// optional memo and submits an RBF transaction with the new bundle.
-    ///
-    /// If the original withdrawal used a memo, pass the same memo again so the
-    /// replacement bundle preserves it. The memo cannot be recovered from the
-    /// encrypted on-chain bundle.
-    pub async fn rbf_update_orchard_bundle_with_memo(
-        &self,
-        btc_tx_hash: String,
-        transaction_options: TransactionOptions,
-        memo: Option<String>,
-    ) -> Result<CryptoHash> {
-        // Regenerate bundle with same parameters
-        let (bundle_hex, expiry_height) = self
-            .regenerate_orchard_bundle(btc_tx_hash.clone(), memo)
+        let chain_specific_data = self
+            .build_zcash_rbf_chain_specific_data(&btc_tx_hash)
             .await?;
 
-        // Submit RBF with only the new bundle - no fee/output changes
-        let near_bridge_client = self.near_bridge_client()?;
-        near_bridge_client
+        self.near_bridge_client()?
             .btc_rbf_increase_gas_fee(
                 ChainKind::Zcash,
                 btc_tx_hash,
-                vec![], // empty outputs = keep original
-                Some(bundle_hex),
-                Some(expiry_height),
+                // Empty output keeps the original transparent outputs.
+                vec![],
+                chain_specific_data,
                 transaction_options,
             )
             .await
@@ -888,14 +856,6 @@ fn parse_utxo_path(path: &str) -> Result<(bitcoin::Txid, u32)> {
     let txid = bitcoin::Txid::from_str(txid_str)
         .map_err(|e| BridgeSdkError::InvalidArgument(format!("Invalid txid in UTXO path: {e}")))?;
     Ok((txid, vout))
-}
-
-/// Calculates the change amount for a transaction.
-/// Returns 0 if there's no change (or negative, which shouldn't happen).
-fn calculate_change_amount(utxo_balance: u64, orchard_amount: u64, gas_fee: u64) -> u64 {
-    utxo_balance
-        .saturating_sub(orchard_amount)
-        .saturating_sub(gas_fee)
 }
 
 #[cfg(test)]
@@ -995,44 +955,6 @@ mod tests {
         let path = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef@notanumber";
         let result = parse_utxo_path(path);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_calculate_change_amount_with_change() {
-        let utxo_balance = 100_000;
-        let orchard_amount = 50_000;
-        let gas_fee = 10_000;
-        let change = calculate_change_amount(utxo_balance, orchard_amount, gas_fee);
-        assert_eq!(change, 40_000);
-    }
-
-    #[test]
-    fn test_calculate_change_amount_no_change() {
-        let utxo_balance = 60_000;
-        let orchard_amount = 50_000;
-        let gas_fee = 10_000;
-        let change = calculate_change_amount(utxo_balance, orchard_amount, gas_fee);
-        assert_eq!(change, 0);
-    }
-
-    #[test]
-    fn test_calculate_change_amount_saturates() {
-        // When fees exceed balance, should return 0 (not underflow)
-        let utxo_balance = 50_000;
-        let orchard_amount = 50_000;
-        let gas_fee = 10_000;
-        let change = calculate_change_amount(utxo_balance, orchard_amount, gas_fee);
-        assert_eq!(change, 0);
-    }
-
-    #[test]
-    fn test_calculate_change_amount_large_values() {
-        // Test with large values close to u64 max
-        let utxo_balance = 1_000_000_000_000u64; // 1 trillion zatoshis
-        let orchard_amount = 500_000_000_000u64;
-        let gas_fee = 100_000_000u64;
-        let change = calculate_change_amount(utxo_balance, orchard_amount, gas_fee);
-        assert_eq!(change, 499_900_000_000u64);
     }
 
     /// `Memo::from_str` accepts a short text payload, pads with zeros when it is
