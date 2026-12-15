@@ -735,6 +735,15 @@ impl OmniConnector {
             return Ok(None);
         };
 
+        // Bundles are built unpadded and the connector rejects any other action count,
+        // so the withdrawal output is always action 0.
+        let actions = original_bundle.actions().len();
+        if actions != 1 {
+            return Err(BridgeSdkError::ZCashOrchardBundleError(format!(
+                "Expected 1 Orchard action in the pending transaction, got {actions}"
+            )));
+        }
+
         let (note, recipient, memo) = original_bundle
             .recover_output_with_ovk(0, &orchard::keys::OutgoingViewingKey::from([0u8; 32]))
             .ok_or_else(|| {
