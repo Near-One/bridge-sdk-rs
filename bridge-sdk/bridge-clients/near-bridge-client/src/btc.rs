@@ -719,9 +719,15 @@ impl NearBridgeClient {
                 args: serde_json::json!({}),
             },
         )
-        .await?;
+        .await;
 
-        Ok(serde_json::from_slice::<near_sdk::NearToken>(&response)?)
+        match response {
+            Ok(response) => Ok(serde_json::from_slice::<near_sdk::NearToken>(&response)?),
+            // Connectors predating the `withdraw_rbf` storage deposit have neither this
+            // view nor the charge.
+            Err(err) if err.is_method_not_found() => Ok(near_sdk::NearToken::from_yoctonear(0)),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Finalizes a BTC transfer by calling `verify_deposit_v2` on the BTC connector contract.
