@@ -808,6 +808,17 @@ impl OmniConnector {
             .withdraw_expiry_height(current_height)
             .await?
             .max(original_tx.expiry_height() + 1);
+        // Fail here rather than in the connector's callback, which keeps the deposit.
+        let gap = near_bridge_client
+            .get_expiry_height_gap(ChainKind::Zcash)
+            .await?;
+        let max_expiry_height = to_block_height(current_height) + gap.saturating_mul(2);
+        if expiry_height > max_expiry_height {
+            return Err(BridgeSdkError::InvalidArgument(format!(
+                "New expiry height {expiry_height} is above {max_expiry_height} \
+                 (current height + 2 * gap); wait for more Zcash blocks"
+            )));
+        }
 
         let bundle_bytes = self
             .build_orchard_bundle(
