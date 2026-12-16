@@ -1660,7 +1660,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-cli"
-version = "0.3.82"
+version = "0.3.83"
 dependencies = [
  "alloy",
  "aptos-bridge-client",
@@ -4476,7 +4476,7 @@ dependencies = [
 
 [[package]]
 name = "near-bridge-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.21.7",
  "bitcoin",
@@ -5212,7 +5212,7 @@ dependencies = [
 
 [[package]]
 name = "omni-connector"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "alloy",
  "aptos-bridge-client",
