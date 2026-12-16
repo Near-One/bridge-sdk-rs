@@ -815,13 +815,19 @@ pub enum OmniConnectorSubCommand {
         #[command(flatten)]
         config_cli: CliConfig,
     },
-    #[clap(about = "Increase Gas Fee for RBF transaction in btc_connector")]
+    #[clap(
+        about = "RBF a pending withdrawal in btc_connector: raise the fee on Bitcoin, bump the expiry height on Zcash"
+    )]
     BtcRBFIncreaseGasFee {
         #[clap(short, long, help = "Chain for the UTXO rebalancing (Bitcoin/Zcash)")]
         chain: UTXOChainArg,
         #[clap(short, long, help = "Bitcoin tx hash")]
         btc_tx_hash: String,
-        #[clap(short, long, help = "Fee rate on UTXO chain")]
+        #[clap(
+            short,
+            long,
+            help = "Fee rate on UTXO chain (Bitcoin only; Zcash RBF keeps the original fee)"
+        )]
         fee_rate: Option<u64>,
         #[command(flatten)]
         config_cli: CliConfig,

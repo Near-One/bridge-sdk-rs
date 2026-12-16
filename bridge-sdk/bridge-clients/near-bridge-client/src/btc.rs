@@ -44,7 +44,6 @@ const BTC_SAFE_VERIFY_DEPOSIT_DEPOSIT: u128 = 1_200_000_000_000_000_000_000;
 const BTC_VERIFY_DEPOSIT_DEPOSIT: u128 = 0;
 const BTC_VERIFY_WITHDRAW_DEPOSIT: u128 = 0;
 const BTC_CANCEL_WITHDRAW_DEPOSIT: u128 = 1;
-const BTC_RBF_INCREASE_GAS_FEE_DEPOSIT: u128 = 0;
 const BTC_VERIFY_ACTIVE_UTXO_MANAGEMENT_DEPOSIT: u128 = 0;
 const BTC_VERIFY_REFUND_FINALIZE_DEPOSIT: u128 = 0;
 const SUBMIT_BTC_TRANSFER_DEPOSIT: u128 = 0;
@@ -654,18 +653,27 @@ impl NearBridgeClient {
             })
     }
 
+    /// Calls `rbf_increase_gas_fee` on the Omni Bridge, which forwards it to the
+    /// connector's `withdraw_rbf`. An empty `outs` keeps the original outputs.
+    /// `chain_specific_data` is Zcash-only: a fresh Orchard bundle and its expiry height
+    /// for a shielded withdrawal, `None` for Bitcoin and transparent Zcash withdrawals.
+    /// Attaches the connector's `required_balance_for_withdraw_rbf` storage deposit,
+    /// which the bridge forwards.
     #[tracing::instrument(skip_all, name = "NEAR BTC RBF INCREASE GAS FEE")]
     pub async fn btc_rbf_increase_gas_fee(
         &self,
         chain: ChainKind,
         btc_tx_hash: String,
         outs: Vec<TxOut>,
-        orchard_bundle_hex: Option<String>,
-        expiry_height: Option<u32>,
+        chain_specific_data: Option<ChainSpecificData>,
         transaction_options: TransactionOptions,
     ) -> Result<CryptoHash> {
         let endpoint = self.endpoint()?;
         let omni_bridge = self.omni_bridge_id()?;
+        let deposit = self
+            .required_balance_for_withdraw_rbf(chain)
+            .await?
+            .as_yoctonear();
         let tx_hash = near_rpc_client::change_and_wait(
             endpoint,
             ChangeRequest {
@@ -677,13 +685,12 @@ impl NearBridgeClient {
                     "chain_kind": chain,
                     "original_btc_pending_verify_id": btc_tx_hash,
                     "output": outs,
-                    "orchard_bundle_bytes": orchard_bundle_hex,
-                    "expiry_height": expiry_height
+                    "chain_specific_data": chain_specific_data,
                 })
                 .to_string()
                 .into_bytes(),
                 gas: BTC_RBF_INCREASE_GAS_FEE_GAS,
-                deposit: BTC_RBF_INCREASE_GAS_FEE_DEPOSIT,
+                deposit,
             },
             transaction_options.wait_until,
             transaction_options.wait_final_outcome_timeout_sec,
@@ -695,6 +702,32 @@ impl NearBridgeClient {
             "Sent BTC RBF Increase Gas Fee transaction"
         );
         Ok(tx_hash)
+    }
+
+    pub async fn required_balance_for_withdraw_rbf(
+        &self,
+        chain: ChainKind,
+    ) -> Result<near_sdk::NearToken> {
+        let endpoint = self.endpoint()?;
+        let btc_connector = self.utxo_chain_connector(chain)?;
+
+        let response = near_rpc_client::view(
+            endpoint,
+            ViewRequest {
+                contract_account_id: btc_connector,
+                method_name: "required_balance_for_withdraw_rbf".to_string(),
+                args: serde_json::json!({}),
+            },
+        )
+        .await;
+
+        match response {
+            Ok(response) => Ok(serde_json::from_slice::<near_sdk::NearToken>(&response)?),
+            // Connectors predating the `withdraw_rbf` storage deposit have neither this
+            // view nor the charge.
+            Err(err) if err.is_method_not_found() => Ok(near_sdk::NearToken::from_yoctonear(0)),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Finalizes a BTC transfer by calling `verify_deposit_v2` on the BTC connector contract.

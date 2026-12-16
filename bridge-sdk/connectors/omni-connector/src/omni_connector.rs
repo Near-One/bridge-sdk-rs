@@ -1727,10 +1727,12 @@ impl OmniConnector {
         .await
     }
 
-    /// Initiates an RBF (Replace-By-Fee) transaction to increase gas fee.
+    /// Initiates an RBF (Replace-By-Fee) transaction for a pending UTXO withdrawal.
     ///
-    /// For Zcash shielded withdrawals, you can optionally provide a new Orchard bundle.
-    /// Use `regenerate_orchard_bundle` to create a new bundle with the same parameters.
+    /// On Bitcoin this rebuilds the outputs with a higher fee (`fee_rate`, or the
+    /// current network rate). On Zcash the connector only allows bumping the expiry
+    /// height (fee and outputs must stay the same), so `fee_rate` must be `None`; see
+    /// [`Self::near_zcash_rbf_bump_expiry`].
     pub async fn near_rbf_increase_gas_fee(
         &self,
         chain: ChainKind,
@@ -1738,53 +1740,18 @@ impl OmniConnector {
         fee_rate: Option<u64>,
         transaction_options: TransactionOptions,
     ) -> Result<CryptoHash> {
-        self.near_rbf_increase_gas_fee_with_bundle(
-            chain,
-            btc_tx_hash,
-            fee_rate,
-            None,
-            None,
-            transaction_options,
-        )
-        .await
-    }
-
-    /// Initiates an RBF (Replace-By-Fee) transaction with an optional new Orchard bundle.
-    ///
-    /// For Zcash shielded withdrawals, this allows replacing the zero-knowledge proof
-    /// while keeping the same recipient and amount. Use `regenerate_orchard_bundle`
-    /// to create a new bundle.
-    ///
-    /// # Arguments
-    /// * `chain` - The chain kind (Btc or Zcash)
-    /// * `btc_tx_hash` - The pending transaction hash to replace
-    /// * `fee_rate` - Optional fee rate override
-    /// * `orchard_bundle_hex` - Optional new Orchard bundle (hex-encoded)
-    /// * `expiry_height` - Optional expiry height for the new bundle
-    /// * `transaction_options` - Transaction options
-    pub async fn near_rbf_increase_gas_fee_with_bundle(
-        &self,
-        chain: ChainKind,
-        btc_tx_hash: String,
-        fee_rate: Option<u64>,
-        orchard_bundle_hex: Option<String>,
-        expiry_height: Option<u32>,
-        transaction_options: TransactionOptions,
-    ) -> Result<CryptoHash> {
-        let near_bridge_client = self.near_bridge_client()?;
-
         if chain == ChainKind::Zcash {
-            return near_bridge_client
-                .btc_rbf_increase_gas_fee(
-                    chain,
-                    btc_tx_hash,
-                    vec![],
-                    orchard_bundle_hex,
-                    expiry_height,
-                    transaction_options,
-                )
+            if fee_rate.is_some() {
+                return Err(BridgeSdkError::InvalidArgument(
+                    "Zcash RBF cannot change the fee: it only bumps the expiry height".to_string(),
+                ));
+            }
+            return self
+                .near_zcash_rbf_bump_expiry(btc_tx_hash, transaction_options)
                 .await;
         }
+
+        let near_bridge_client = self.near_bridge_client()?;
 
         let btc_pending_info = near_bridge_client
             .get_btc_pending_info(chain, btc_tx_hash.clone())
@@ -1867,7 +1834,7 @@ impl OmniConnector {
         );
 
         near_bridge_client
-            .btc_rbf_increase_gas_fee(chain, btc_tx_hash, outs, None, None, transaction_options)
+            .btc_rbf_increase_gas_fee(chain, btc_tx_hash, outs, None, transaction_options)
             .await
     }
 
