@@ -476,14 +476,31 @@ impl OmniConnector {
             return Ok(None);
         };
 
+        // `utxo.path` is the key-derivation path, not "txid@vout", and the pending
+        // info does not keep the UTXO keys, so the outpoints come from the original
+        // transaction, whose inputs follow the order of `vutxos`.
+        if original.prevouts.len() != pending_info.vutxos.len() {
+            return Err(BridgeSdkError::ZCashOrchardBundleError(format!(
+                "Pending transaction spends {} transparent inputs, but the pending info has {} UTXOs",
+                original.prevouts.len(),
+                pending_info.vutxos.len()
+            )));
+        }
         let input_points = pending_info
             .vutxos
             .iter()
-            .map(|vutxo| {
+            .zip(&original.prevouts)
+            .map(|(vutxo, out_point)| {
                 let VUTXO::Current(utxo) = vutxo;
-                let (txid, vout) = parse_utxo_path(&utxo.path)?;
+                if out_point.vout != utxo.vout {
+                    return Err(BridgeSdkError::ZCashOrchardBundleError(format!(
+                        "Input {out_point} of the pending transaction does not match \
+                         the pending UTXO with vout {}",
+                        utxo.vout
+                    )));
+                }
                 Ok(InputPoint {
-                    out_point: OutPoint { txid, vout },
+                    out_point: *out_point,
                     utxo: utxo_utils::UTXO {
                         path: utxo.path.clone(),
                         tx_bytes: utxo.tx_bytes.clone(),
@@ -866,6 +883,8 @@ struct ShieldedWithdrawal {
     memo: MemoBytes,
     tx_out_change: Option<TxOut>,
     expiry_height: BlockHeight,
+    /// Transparent inputs spent by the original transaction, in wire order.
+    prevouts: Vec<OutPoint>,
 }
 
 /// Recovers the shielded output of a signed withdrawal transaction with the
@@ -933,6 +952,19 @@ fn recover_shielded_withdrawal(tx_bytes: &[u8]) -> Result<Option<ShieldedWithdra
         memo,
         tx_out_change,
         expiry_height: tx.expiry_height(),
+        prevouts: tx
+            .transparent_bundle()
+            .map(|bundle| {
+                bundle
+                    .vin()
+                    .iter()
+                    .map(|txin| OutPoint {
+                        txid: bitcoin::Txid::from_byte_array(*txin.prevout().hash()),
+                        vout: txin.prevout().n(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }))
 }
 
@@ -1008,6 +1040,13 @@ mod tests {
         // P2PKH: OP_DUP OP_HASH160 <20 bytes> OP_EQUALVERIFY OP_CHECKSIG
         let expected_script = [&[0x76, 0xa9, 0x14][..], &[3u8; 20], &[0x88, 0xac]].concat();
         assert_eq!(change.script_pubkey.as_bytes(), expected_script.as_slice());
+        assert_eq!(
+            recovered.prevouts,
+            vec![OutPoint {
+                txid: bitcoin::Txid::from_byte_array([9u8; 32]),
+                vout: 1,
+            }]
+        );
     }
 
     #[test]
