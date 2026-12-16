@@ -7,27 +7,21 @@ use bitcoin::hashes::Hash;
 use near_bridge_client::btc::{ChainSpecificData, VUTXO};
 use omni_types::ChainKind;
 use orchard::circuit::OrchardCircuitVersion;
-use pczt::roles::{
-    creator::Creator, io_finalizer::IoFinalizer, prover::Prover, tx_extractor::TransactionExtractor,
-};
 use sha2::Digest;
 use std::str::FromStr;
 use std::sync::OnceLock;
 use utxo_utils::address::{Network, UTXOAddress};
 use utxo_utils::InputPoint;
 use zcash_primitives::transaction::components::orchard::bundle_version_for_branch;
-use zcash_primitives::transaction::fees::zip317;
-use zcash_primitives::transaction::sighash::SignableInput;
-use zcash_primitives::transaction::txid::TxIdDigester;
-use zcash_primitives::transaction::{
-    sighash_v5, sighash_v6, Authorized, TransactionData, TxVersion,
-};
+use zcash_primitives::transaction::fees::{fixed, zip317};
+use zcash_primitives::transaction::sighash::{PrecomputedSighashData, SignableInput};
+use zcash_primitives::transaction::{EffectsOnly, TransactionData, TxVersion};
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 use zcash_protocol::memo::{Memo, MemoBytes};
+use zcash_protocol::value::{ZatBalance, Zatoshis};
 use zcash_rand::rand_core::UnwrapErr;
 use zcash_rand::rngs::SysRng;
 use zcash_transparent::address::TransparentAddress;
-use zcash_transparent::bundle::Bundle;
 
 static ORCHARD_PROVING_KEY_POST_NU6_2: OnceLock<orchard::circuit::ProvingKey> = OnceLock::new();
 static ORCHARD_PROVING_KEY_POST_NU6_3: OnceLock<orchard::circuit::ProvingKey> = OnceLock::new();
@@ -76,7 +70,8 @@ enum ShieldedPool {
     /// The legacy Orchard pool, carried by V5 transactions (branches up to
     /// Nu6.2).
     Orchard,
-    /// The Ironwood pool, carried by V6 transactions (Nu6.3 onward). The
+    /// The Ironwood pool, carried by V6 transactions (Nu6.3 onward, including
+    /// NU7 and NU8, which keep the V6 format). The
     /// NU6.3 turnstile closes the legacy Orchard pool for cross-address
     /// outputs, so shielded withdrawals must enter the Ironwood pool.
     Ironwood,
@@ -108,8 +103,8 @@ impl ShieldedPool {
 /// Returns the shielded pool and the Orchard circuit version mandated by the
 /// consensus branch active at the given height (the legacy Orchard pool with
 /// the `FixedPostNu6_2` circuit before NU6.3; the Ironwood pool with the
-/// `PostNu6_3` circuit after the NU6.3 activation — height 3,428,143 on
-/// mainnet, 4,134,000 on testnet).
+/// `PostNu6_3` circuit from the NU6.3 activation — height 3,428,143 on
+/// mainnet, 4,134,000 on testnet — through NU7 and NU8).
 fn shielded_pool_and_circuit(
     params: &zcash_protocol::consensus::Network,
     height: BlockHeight,
@@ -131,7 +126,8 @@ fn to_block_height(height: u64) -> BlockHeight {
 }
 
 enum OrchardFee {
-    /// Standard zip317 fee, absorbed by the caller's transparent change output.
+    /// Whatever the transparent change leaves unspent (the contract's gas
+    /// fee), which must cover at least the standard ZIP 317 fee.
     Zip317,
     /// Exact fee in zatoshis, with no transparent change (refunds).
     Fixed(u64),
@@ -194,7 +190,6 @@ impl OmniConnector {
         let mut builder = zcash_primitives::transaction::builder::Builder::new(
             params,
             target_height,
-            expiry_height,
             zcash_primitives::transaction::builder::BuildConfig::Standard {
                 sapling_anchor: None,
                 orchard_anchor: Some(orchard::Anchor::empty_tree()),
@@ -205,7 +200,8 @@ impl OmniConnector {
                 orchard_padding: zcash_primitives::transaction::builder::BundlePadding::UNPADDED,
                 ironwood_padding: zcash_primitives::transaction::builder::BundlePadding::UNPADDED,
             },
-        );
+        )
+        .with_expiry_height(expiry_height);
 
         // Pin the transaction version explicitly: V5 up to Nu6.2, V6 from
         // NU6.3 onward (the Ironwood bundle only exists in the V6 format).
@@ -278,106 +274,6 @@ impl OmniConnector {
         }
 
         Ok(builder)
-    }
-
-    async fn get_transparent_bundle(
-        &self,
-        current_height: u64,
-        input_points: Vec<InputPoint>,
-        tx_out_change: Option<&TxOut>,
-        expiry_height: BlockHeight,
-    ) -> Result<Option<Bundle<zcash_transparent::builder::Unauthorized>>> {
-        let builder = self
-            .get_builder_with_transparent(
-                current_height,
-                input_points,
-                tx_out_change,
-                expiry_height,
-            )
-            .await?;
-        Ok(builder.get_transp_bundel())
-    }
-
-    async fn validate_orchard(
-        &self,
-        auth_data: &TransactionData<Authorized>,
-        current_height: u64,
-        input_points: Vec<InputPoint>,
-        tx_out_change: Option<&TxOut>,
-        expiry_height: BlockHeight,
-    ) -> Result<()> {
-        let (pool, circuit_version) =
-            shielded_pool_and_circuit(&self.zcash_params()?, to_block_height(current_height))?;
-
-        let tx_orchard = match pool {
-            ShieldedPool::Orchard => auth_data.orchard_bundle(),
-            ShieldedPool::Ironwood => auth_data.ironwood_bundle(),
-        }
-        .ok_or_else(|| {
-            BridgeSdkError::ZCashOrchardBundleError(format!(
-                "Missing {pool:?} bundle in transaction"
-            ))
-        })?;
-
-        let txid_parts = auth_data.digest(TxIdDigester);
-
-        let transparent_bundle = self
-            .get_transparent_bundle(current_height, input_points, tx_out_change, expiry_height)
-            .await?;
-
-        let shielded_sig_commitment = match pool {
-            ShieldedPool::Orchard => sighash_v5::my_signature_hash(
-                auth_data,
-                transparent_bundle,
-                &SignableInput::Shielded,
-                &txid_parts,
-            ),
-            ShieldedPool::Ironwood => sighash_v6::my_signature_hash_v6(
-                auth_data,
-                transparent_bundle,
-                &SignableInput::Shielded,
-                &txid_parts,
-            ),
-        };
-
-        let sighash: [u8; 32] = shielded_sig_commitment
-            .as_ref()
-            .get(..32)
-            .ok_or_else(|| {
-                BridgeSdkError::ZCashOrchardBundleError(
-                    "Shielded signature commitment is shorter than 32 bytes".to_string(),
-                )
-            })?
-            .try_into()
-            .map_err(|_| {
-                BridgeSdkError::ZCashOrchardBundleError(
-                    "Failed to convert sighash to [u8; 32]".to_string(),
-                )
-            })?;
-
-        let verifying_key = orchard_verifying_key(circuit_version)?;
-
-        tx_orchard.verify_proof(verifying_key).map_err(|err| {
-            BridgeSdkError::ZCashOrchardBundleError(format!(
-                "Orchard proof verification failed: {err}"
-            ))
-        })?;
-
-        let mut validator = orchard::bundle::BatchValidator::new(verifying_key);
-        validator.add_bundle(tx_orchard, sighash).map_err(|err| {
-            BridgeSdkError::ZCashOrchardBundleError(format!(
-                "Failed to add Orchard bundle to batch validator: {err:?}"
-            ))
-        })?;
-
-        let is_valid = validator.validate(UnwrapErr(SysRng));
-        if !is_valid {
-            return Err(BridgeSdkError::ZCashOrchardBundleError(
-                "Batch Orchard validation failed".to_string(),
-            ));
-        }
-
-        Ok(())
     }
 
     /// Creates an Orchard bundle for a shielded Zcash withdrawal (no memo).
@@ -460,158 +356,16 @@ impl OmniConnector {
         expiry_height: BlockHeight,
         fee: OrchardFee,
     ) -> Result<Vec<u8>> {
-        let mut builder = self
+        let builder = self
             .get_builder_with_transparent(
                 current_height,
-                input_points.clone(),
+                input_points,
                 tx_out_change,
                 expiry_height,
             )
             .await?;
 
-        let rng = UnwrapErr(SysRng);
-
-        let (pool, circuit_version) =
-            shielded_pool_and_circuit(&self.zcash_params()?, to_block_height(current_height))?;
-
-        // From NU6.3 the legacy Orchard pool is closed for cross-address
-        // outputs (turnstile), so the withdrawal output goes to the Ironwood
-        // pool instead; the recipient address stays the same.
-        match pool {
-            ShieldedPool::Orchard => builder.add_orchard_output::<zip317::FeeRule>(
-                Some(orchard::keys::OutgoingViewingKey::from([0u8; 32])),
-                recipient,
-                zcash_protocol::value::Zatoshis::const_from_u64(amount),
-                memo_bytes,
-            ),
-            ShieldedPool::Ironwood => builder.add_ironwood_output::<zip317::FeeRule>(
-                Some(orchard::keys::OutgoingViewingKey::from([0u8; 32])),
-                recipient,
-                zcash_protocol::value::Zatoshis::const_from_u64(amount),
-                memo_bytes,
-            ),
-        }
-        .map_err(|err| {
-            BridgeSdkError::ZCashOrchardBundleError(format!(
-                "Error on add {pool:?} output: {err:?}"
-            ))
-        })?;
-
-        let pczt_parts = match fee {
-            OrchardFee::Zip317 => {
-                builder
-                    .build_for_pczt(rng, &zip317::FeeRule::standard())
-                    .map_err(|err| {
-                        BridgeSdkError::ZCashOrchardBundleError(format!(
-                            "Error on build PCZT: {err}"
-                        ))
-                    })?
-                    .pczt_parts
-            }
-            OrchardFee::Fixed(fee) => {
-                let fee_rule = zcash_primitives::transaction::fees::fixed::FeeRule::non_standard(
-                    zcash_protocol::value::Zatoshis::const_from_u64(fee),
-                );
-                builder
-                    .build_for_pczt(rng, &fee_rule)
-                    .map_err(|err| {
-                        BridgeSdkError::ZCashOrchardBundleError(format!(
-                            "Error on build PCZT: {err}"
-                        ))
-                    })?
-                    .pczt_parts
-            }
-        };
-
-        let pczt = Creator::build_from_parts(pczt_parts).ok_or_else(|| {
-            BridgeSdkError::ZCashOrchardBundleError(
-                "Error on Creator::build_from_parts".to_string(),
-            )
-        })?;
-
-        let pczt = IoFinalizer::new(pczt)
-            .finalize_io(UnwrapErr(SysRng))
-            .map_err(|err| {
-                BridgeSdkError::ZCashOrchardBundleError(format!(
-                    "Error on IoFinalizer::finalize_io: {err:?}"
-                ))
-            })?;
-
-        let prover = Prover::new(pczt);
-        let pczt = match pool {
-            ShieldedPool::Orchard => prover
-                .create_orchard_proof(UnwrapErr(SysRng), orchard_proving_key(circuit_version)?)
-                .map_err(|err| {
-                    BridgeSdkError::ZCashOrchardBundleError(format!(
-                        "Error on create orchard proof: {err:?}"
-                    ))
-                })?,
-            ShieldedPool::Ironwood => prover
-                .create_ironwood_proof(UnwrapErr(SysRng), orchard_proving_key(circuit_version)?)
-                .map_err(|err| {
-                    BridgeSdkError::ZCashOrchardBundleError(format!(
-                        "Error on create ironwood proof: {err:?}"
-                    ))
-                })?,
-        }
-        .finish();
-
-        let tx: zcash_primitives::transaction::Transaction = TransactionExtractor::new(pczt)
-            .extract(UnwrapErr(SysRng))
-            .map_err(|err| {
-                BridgeSdkError::ZCashOrchardBundleError(format!(
-                    "Error on extract transaction: {err:?}"
-                ))
-            })?;
-
-        if tx.version() != pool.tx_version() {
-            return Err(BridgeSdkError::ZCashOrchardBundleError(format!(
-                "Invalid transaction version: expected {:?}, got {:?}",
-                pool.tx_version(),
-                tx.version()
-            )));
-        }
-
-        if tx.lock_time() != 0 {
-            return Err(BridgeSdkError::ZCashOrchardBundleError(format!(
-                "Invalid transaction lock_time: expected 0, got {}",
-                tx.lock_time()
-            )));
-        }
-
-        let auth_data = tx.into_data();
-
-        self.validate_orchard(
-            &auth_data,
-            current_height,
-            input_points,
-            tx_out_change,
-            expiry_height,
-        )
-        .await?;
-
-        let mut res = Vec::new();
-        match pool {
-            ShieldedPool::Orchard => {
-                zcash_primitives::transaction::components::orchard::write_v5_bundle(
-                    auth_data.orchard_bundle(),
-                    &mut res,
-                )
-            }
-            ShieldedPool::Ironwood => {
-                zcash_primitives::transaction::components::orchard::write_v6_bundle(
-                    auth_data.ironwood_bundle(),
-                    &mut res,
-                )
-            }
-        }
-        .map_err(|err| {
-            BridgeSdkError::ZCashOrchardBundleError(format!(
-                "Error on write {pool:?} bundle: {err}"
-            ))
-        })?;
-
-        Ok(res)
+        build_shielded_bundle(builder, recipient, amount, memo_bytes, fee)
     }
 
     /// Build the `ChainSpecificData` (Orchard bundle) for a shielded Zcash refund
@@ -876,6 +630,301 @@ impl OmniConnector {
     }
 }
 
+/// Adds the withdrawal output to `builder` (which already holds the
+/// transparent inputs and change), proves and binds the shielded bundle, and
+/// returns its serialized form.
+fn build_shielded_bundle(
+    mut builder: zcash_primitives::transaction::builder::Builder<
+        zcash_protocol::consensus::Network,
+        (),
+    >,
+    recipient: orchard::Address,
+    amount: u64,
+    memo_bytes: MemoBytes,
+    fee: OrchardFee,
+) -> Result<Vec<u8>> {
+    let rng = UnwrapErr(SysRng);
+
+    let (pool, circuit_version) =
+        shielded_pool_and_circuit(builder.params(), builder.target_height())?;
+
+    // From NU6.3 the legacy Orchard pool is closed for cross-address
+    // outputs (turnstile), so the withdrawal output goes to the Ironwood
+    // pool instead; the recipient address stays the same.
+    match pool {
+        ShieldedPool::Orchard => builder.add_orchard_output::<zip317::FeeRule>(
+            Some(orchard::keys::OutgoingViewingKey::from([0u8; 32])),
+            recipient,
+            zcash_protocol::value::Zatoshis::const_from_u64(amount),
+            memo_bytes,
+        ),
+        ShieldedPool::Ironwood => builder.add_ironwood_output::<zip317::FeeRule>(
+            Some(orchard::keys::OutgoingViewingKey::from([0u8; 32])),
+            recipient,
+            zcash_protocol::value::Zatoshis::const_from_u64(amount),
+            memo_bytes,
+        ),
+    }
+    .map_err(|err| {
+        BridgeSdkError::ZCashOrchardBundleError(format!("Error on add {pool:?} output: {err:?}"))
+    })?;
+
+    // The builder rejects any surplus over the fee rule, so build with a
+    // fixed fee equal to everything the outputs leave unspent. For a
+    // standard withdrawal that is the contract's gas fee, which must cover
+    // at least the ZIP 317 conventional fee.
+    let fee = match fee {
+        OrchardFee::Zip317 => {
+            let inputs_value = builder
+                .transparent_inputs()
+                .iter()
+                .try_fold(0u64, |sum, input| {
+                    sum.checked_add(input.coin().value().into())
+                });
+            let outputs_value = builder
+                .transparent_outputs()
+                .iter()
+                .try_fold(0u64, |sum, output| sum.checked_add(output.value().into()));
+            let implied_fee = inputs_value
+                .zip(outputs_value)
+                .and_then(|(inputs, outputs)| inputs.checked_sub(outputs))
+                .and_then(|value| value.checked_sub(amount))
+                .ok_or_else(|| {
+                    BridgeSdkError::ZCashOrchardBundleError(
+                        "Transparent inputs do not cover the withdrawal amount and outputs"
+                            .to_string(),
+                    )
+                })?;
+            let min_fee = builder
+                .get_fee(&zip317::FeeRule::standard())
+                .map_err(|err| {
+                    BridgeSdkError::ZCashOrchardBundleError(format!(
+                        "Error on compute ZIP 317 fee: {err:?}"
+                    ))
+                })?;
+            if implied_fee < u64::from(min_fee) {
+                return Err(BridgeSdkError::ZCashOrchardBundleError(format!(
+                    "Fee {implied_fee} is below the ZIP 317 fee {}",
+                    u64::from(min_fee)
+                )));
+            }
+            implied_fee
+        }
+        OrchardFee::Fixed(fee) => fee,
+    };
+
+    let mut pczt_parts = builder
+        .build_for_pczt(
+            rng,
+            &fixed::FeeRule::non_standard(Zatoshis::const_from_u64(fee)),
+        )
+        .map_err(|err| {
+            BridgeSdkError::ZCashOrchardBundleError(format!("Error on build PCZT: {err}"))
+        })?
+        .pczt_parts;
+
+    if pczt_parts.version != pool.tx_version() {
+        return Err(BridgeSdkError::ZCashOrchardBundleError(format!(
+            "Invalid transaction version: expected {:?}, got {:?}",
+            pool.tx_version(),
+            pczt_parts.version
+        )));
+    }
+
+    if pczt_parts.lock_time != 0 {
+        return Err(BridgeSdkError::ZCashOrchardBundleError(format!(
+            "Invalid transaction lock_time: expected 0, got {}",
+            pczt_parts.lock_time
+        )));
+    }
+
+    let mut shielded_bundle = match pool {
+        ShieldedPool::Orchard => pczt_parts.orchard.take(),
+        ShieldedPool::Ironwood => pczt_parts.ironwood.take(),
+    }
+    .ok_or_else(|| {
+        BridgeSdkError::ZCashOrchardBundleError(format!("Missing {pool:?} bundle in PCZT"))
+    })?;
+
+    let sighash = shielded_sighash(&pczt_parts, pool, &shielded_bundle)?;
+
+    // Sign the dummy spends that pad the bundle's actions.
+    shielded_bundle
+        .finalize_io(sighash, UnwrapErr(SysRng))
+        .map_err(|err| {
+            BridgeSdkError::ZCashOrchardBundleError(format!(
+                "Error on finalize {pool:?} IO: {err:?}"
+            ))
+        })?;
+
+    shielded_bundle
+        .create_proof(orchard_proving_key(circuit_version)?, UnwrapErr(SysRng))
+        .map_err(|err| {
+            BridgeSdkError::ZCashOrchardBundleError(format!(
+                "Error on create {pool:?} proof: {err:?}"
+            ))
+        })?;
+
+    let bundle = shielded_bundle
+        .extract::<ZatBalance>()
+        .map_err(|err| {
+            BridgeSdkError::ZCashOrchardBundleError(format!(
+                "Error on extract {pool:?} bundle: {err:?}"
+            ))
+        })?
+        .ok_or_else(|| BridgeSdkError::ZCashOrchardBundleError(format!("Empty {pool:?} bundle")))?
+        .apply_binding_signature(sighash, UnwrapErr(SysRng))
+        .ok_or_else(|| {
+            BridgeSdkError::ZCashOrchardBundleError(format!(
+                "Error on apply {pool:?} binding signature"
+            ))
+        })?;
+
+    validate_shielded_bundle(&bundle, sighash, circuit_version)?;
+
+    let mut res = Vec::new();
+    match pool {
+        ShieldedPool::Orchard => {
+            zcash_primitives::transaction::components::orchard::write_v5_bundle(
+                Some(&bundle),
+                &mut res,
+            )
+        }
+        ShieldedPool::Ironwood => {
+            zcash_primitives::transaction::components::orchard::write_v6_bundle(
+                Some(&bundle),
+                &mut res,
+            )
+        }
+    }
+    .map_err(|err| {
+        BridgeSdkError::ZCashOrchardBundleError(format!("Error on write {pool:?} bundle: {err}"))
+    })?;
+
+    Ok(res)
+}
+
+/// Computes the shielded signature hash of the transaction described by
+/// `pczt_parts`, with `shielded_bundle` as its `pool` bundle. The sighash
+/// commits to the transparent inputs' previous outputs, which the PCZT
+/// transparent bundle carries.
+fn shielded_sighash<P: zcash_protocol::consensus::Parameters>(
+    pczt_parts: &zcash_primitives::transaction::builder::PcztParts<P>,
+    pool: ShieldedPool,
+    shielded_bundle: &orchard::pczt::Bundle,
+) -> Result<[u8; 32]> {
+    let (transparent_effects, signing_context) = match &pczt_parts.transparent {
+        Some(transparent) => (
+            transparent.extract_effects().map_err(|err| {
+                BridgeSdkError::ZCashOrchardBundleError(format!(
+                    "Error on extract transparent effects: {err:?}"
+                ))
+            })?,
+            transparent.signing_context(),
+        ),
+        None => (
+            None,
+            zcash_transparent::sighash::TransparentSigningContext::new(Vec::new(), Vec::new()),
+        ),
+    };
+
+    // V5 signatures commit to the Orchard anchor; from V6 the anchor is
+    // authorizing data, so it is left out of the effects (as the PCZT IO
+    // Finalizer does).
+    let shielded_effects = shielded_bundle
+        .extract_effects::<ZatBalance>()
+        .map_err(|err| {
+            BridgeSdkError::ZCashOrchardBundleError(format!(
+                "Error on extract {pool:?} effects: {err:?}"
+            ))
+        })?
+        .map(|bundle| {
+            bundle.map_authorization_with_anchor(
+                &mut (),
+                |_, anchor| match pool {
+                    ShieldedPool::Orchard => anchor,
+                    ShieldedPool::Ironwood => None,
+                },
+                |_, _, sig| sig,
+                |_, auth| auth,
+            )
+        });
+
+    let tx_data: TransactionData<EffectsOnly> = match pool {
+        ShieldedPool::Orchard => TransactionData::from_parts(
+            TxVersion::V5,
+            pczt_parts.consensus_branch_id,
+            pczt_parts.lock_time,
+            pczt_parts.expiry_height,
+            transparent_effects,
+            None,
+            None,
+            shielded_effects,
+        )
+        .map_err(|err| {
+            BridgeSdkError::ZCashOrchardBundleError(format!(
+                "Error on assemble transaction effects: {err}"
+            ))
+        })?,
+        ShieldedPool::Ironwood => TransactionData::from_parts_v6(
+            pczt_parts.consensus_branch_id,
+            pczt_parts.lock_time,
+            pczt_parts.expiry_height,
+            transparent_effects,
+            None,
+            None,
+            shielded_effects,
+        ),
+    };
+
+    let sighash_data =
+        PrecomputedSighashData::new_zip244_with_context(tx_data, &(), &signing_context).map_err(
+            |err| {
+                BridgeSdkError::ZCashOrchardBundleError(format!(
+                    "Failed to compute transaction digests: {err:?}"
+                ))
+            },
+        )?;
+
+    Ok(*sighash_data
+        .signature_hash(&SignableInput::Shielded)
+        .map_err(|err| {
+            BridgeSdkError::ZCashOrchardBundleError(format!(
+                "Failed to compute shielded sighash: {err}"
+            ))
+        })?
+        .as_ref())
+}
+
+/// Verifies the shielded bundle's proof, spend authorization signatures and
+/// binding signature against `sighash`.
+fn validate_shielded_bundle(
+    bundle: &orchard::Bundle<orchard::bundle::Authorized, ZatBalance>,
+    sighash: [u8; 32],
+    circuit_version: OrchardCircuitVersion,
+) -> Result<()> {
+    let verifying_key = orchard_verifying_key(circuit_version)?;
+
+    bundle.verify_proof(verifying_key).map_err(|err| {
+        BridgeSdkError::ZCashOrchardBundleError(format!("Orchard proof verification failed: {err}"))
+    })?;
+
+    let mut validator = orchard::bundle::BatchValidator::new(verifying_key);
+    validator.add_bundle(bundle, sighash).map_err(|err| {
+        BridgeSdkError::ZCashOrchardBundleError(format!(
+            "Failed to add Orchard bundle to batch validator: {err:?}"
+        ))
+    })?;
+
+    if !validator.validate(UnwrapErr(SysRng)) {
+        return Err(BridgeSdkError::ZCashOrchardBundleError(
+            "Batch Orchard validation failed".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Parses a UTXO path string (format: "txid@vout") into txid and vout components.
 fn parse_utxo_path(path: &str) -> Result<(bitcoin::Txid, u32)> {
     let parts: Vec<&str> = path.split('@').collect();
@@ -924,7 +973,7 @@ mod tests {
     /// The consensus branch (and thus the target shielded pool, transaction
     /// version and Orchard circuit version) must follow the configured
     /// network: NU6.3 activates at height 3,428,143 on mainnet and 4,134,000
-    /// on testnet.
+    /// on testnet, NU8 at 3,685,000 on mainnet and 4,726,000 on testnet.
     #[test]
     fn test_shielded_pool_and_circuit_by_network() {
         use zcash_protocol::consensus::Network;
@@ -949,8 +998,251 @@ mod tests {
                 .unwrap(),
             (ShieldedPool::Ironwood, OrchardCircuitVersion::PostNu6_3)
         );
+        for (params, nu8_height) in [
+            (Network::MainNetwork, 3_685_000),
+            (Network::TestNetwork, 4_726_000),
+        ] {
+            let height = BlockHeight::from_u32(nu8_height);
+            assert_eq!(BranchId::for_height(&params, height), BranchId::Nu8);
+            assert_eq!(
+                shielded_pool_and_circuit(&params, height).unwrap(),
+                (ShieldedPool::Ironwood, OrchardCircuitVersion::PostNu6_3)
+            );
+        }
         assert_eq!(ShieldedPool::Orchard.tx_version(), TxVersion::V5);
         assert_eq!(ShieldedPool::Ironwood.tx_version(), TxVersion::V6);
+    }
+
+    /// A builder holding one P2PKH input worth `input_value` and, if
+    /// `change_value` is non-zero, a P2PKH change output — the shape
+    /// `get_builder_with_transparent` produces.
+    fn test_builder(
+        params: zcash_protocol::consensus::Network,
+        height: BlockHeight,
+        expiry_height: BlockHeight,
+        input_value: u64,
+        change_value: u64,
+    ) -> zcash_primitives::transaction::builder::Builder<zcash_protocol::consensus::Network, ()>
+    {
+        let (pool, _) = shielded_pool_and_circuit(&params, height).unwrap();
+        let mut builder = zcash_primitives::transaction::builder::Builder::new(
+            params,
+            height,
+            zcash_primitives::transaction::builder::BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: Some(orchard::Anchor::empty_tree()),
+                ironwood_anchor: Some(orchard::Anchor::empty_tree()),
+                orchard_padding: zcash_primitives::transaction::builder::BundlePadding::UNPADDED,
+                ironwood_padding: zcash_primitives::transaction::builder::BundlePadding::UNPADDED,
+            },
+        )
+        .with_expiry_height(expiry_height);
+        builder
+            .propose_version::<std::convert::Infallible>(pool.tx_version())
+            .unwrap();
+
+        let sk = zcash_secp256k1::SecretKey::from_secret_bytes([3u8; 32]).unwrap();
+        let pk = zcash_secp256k1::PublicKey::from_secret_key(&sk);
+        let h160: [u8; 20] = ripemd::Ripemd160::digest(sha2::Sha256::digest(pk.serialize())).into();
+        builder
+            .add_transparent_p2pkh_input(
+                pk,
+                zcash_transparent::bundle::OutPoint::new([9u8; 32], 1),
+                zcash_transparent::bundle::TxOut::new(
+                    Zatoshis::const_from_u64(input_value),
+                    TransparentAddress::PublicKeyHash(h160).script().into(),
+                ),
+            )
+            .unwrap();
+        if change_value > 0 {
+            builder
+                .add_transparent_output(
+                    &TransparentAddress::PublicKeyHash([1; 20]),
+                    Zatoshis::const_from_u64(change_value),
+                )
+                .unwrap();
+        }
+        builder
+    }
+
+    fn test_recipient() -> orchard::Address {
+        orchard::keys::FullViewingKey::from(
+            &orchard::keys::SpendingKey::from_bytes([7; 32]).unwrap(),
+        )
+        .address_at(0u32, orchard::keys::Scope::External)
+    }
+
+    /// Builds the shielded bundle the SDK hands to the contract, then
+    /// assembles the full transaction the contract would broadcast (with the
+    /// transparent inputs still unsigned), round-trips it through the wire
+    /// format and checks the bundle against the sighash computed from that
+    /// transaction — independently of the SDK's own sighash path.
+    fn assert_bundle_valid_in_transaction(
+        params: zcash_protocol::consensus::Network,
+        height: BlockHeight,
+        expiry_height: BlockHeight,
+        input_value: u64,
+        change_value: u64,
+        amount: u64,
+        fee: OrchardFee,
+    ) {
+        let (pool, circuit_version) = shielded_pool_and_circuit(&params, height).unwrap();
+        let builder = test_builder(params, height, expiry_height, input_value, change_value);
+        let signing_context = zcash_transparent::sighash::TransparentSigningContext::new(
+            builder
+                .transparent_inputs()
+                .iter()
+                .map(|input| (input.outpoint().clone(), input.coin().clone()))
+                .collect(),
+            Vec::new(),
+        );
+        let transparent_bundle = zcash_transparent::bundle::Bundle::from_parts(
+            builder
+                .transparent_inputs()
+                .iter()
+                .map(|input| {
+                    zcash_transparent::bundle::TxIn::from_parts(
+                        input.outpoint().clone(),
+                        zcash_transparent::address::Script::default(),
+                        u32::MAX,
+                    )
+                })
+                .collect(),
+            builder.transparent_outputs().to_vec(),
+            Vec::new(),
+            Vec::new(),
+            zcash_transparent::bundle::Authorized,
+        );
+
+        let bundle_bytes =
+            build_shielded_bundle(builder, test_recipient(), amount, MemoBytes::empty(), fee)
+                .unwrap();
+
+        let branch_id = BranchId::for_height(&params, height);
+        let bundle = match pool {
+            ShieldedPool::Orchard => {
+                zcash_primitives::transaction::components::orchard::read_v5_bundle(
+                    &bundle_bytes[..],
+                    branch_id,
+                )
+            }
+            ShieldedPool::Ironwood => {
+                zcash_primitives::transaction::components::orchard::read_v6_bundle(
+                    &bundle_bytes[..],
+                    branch_id,
+                    pool.value_pool(),
+                )
+            }
+        }
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            i64::from(*bundle.value_balance()),
+            -i64::try_from(amount).unwrap()
+        );
+
+        let tx_data = match pool {
+            ShieldedPool::Orchard => {
+                TransactionData::<zcash_primitives::transaction::Authorized>::from_parts(
+                    TxVersion::V5,
+                    branch_id,
+                    0,
+                    expiry_height,
+                    Some(transparent_bundle),
+                    None,
+                    None,
+                    Some(bundle),
+                )
+                .unwrap()
+            }
+            ShieldedPool::Ironwood => TransactionData::from_parts_v6(
+                branch_id,
+                0,
+                expiry_height,
+                Some(transparent_bundle),
+                None,
+                None,
+                Some(bundle),
+            ),
+        };
+        let mut tx_bytes = Vec::new();
+        tx_data.freeze().unwrap().write(&mut tx_bytes).unwrap();
+        let tx =
+            zcash_primitives::transaction::Transaction::read(&tx_bytes[..], branch_id).unwrap();
+        assert_eq!(tx.version(), pool.tx_version());
+        assert_eq!(tx.expiry_height(), expiry_height);
+
+        let sighash_data =
+            PrecomputedSighashData::new_zip244_with_context(tx.into_data(), &(), &signing_context)
+                .unwrap();
+        let sighash: [u8; 32] = *sighash_data
+            .signature_hash(&SignableInput::Shielded)
+            .unwrap()
+            .as_ref();
+        let bundle = match pool {
+            ShieldedPool::Orchard => sighash_data.tx().orchard_bundle(),
+            ShieldedPool::Ironwood => sighash_data.tx().ironwood_bundle(),
+        }
+        .unwrap();
+        validate_shielded_bundle(bundle, sighash, circuit_version).unwrap();
+    }
+
+    /// NU8 (testnet): a withdrawal whose gas fee exceeds the ZIP 317 fee goes
+    /// to the Ironwood pool in a V6 transaction under the NU8 branch ID.
+    #[test]
+    fn test_build_shielded_bundle_nu8_withdrawal() {
+        let height = BlockHeight::from_u32(4_726_100);
+        assert_eq!(
+            u32::from(BranchId::for_height(
+                &zcash_protocol::consensus::Network::TestNetwork,
+                height
+            )),
+            0x42e1_3092
+        );
+        assert_bundle_valid_in_transaction(
+            zcash_protocol::consensus::Network::TestNetwork,
+            height,
+            height + 100,
+            100_000,
+            40_000,
+            50_000,
+            OrchardFee::Zip317,
+        );
+    }
+
+    /// NU8 (mainnet): a refund with a fixed fee, no change and no expiry.
+    #[test]
+    fn test_build_shielded_bundle_nu8_refund() {
+        assert_bundle_valid_in_transaction(
+            zcash_protocol::consensus::Network::MainNetwork,
+            BlockHeight::from_u32(3_685_100),
+            BlockHeight::from_u32(0),
+            100_000,
+            0,
+            90_000,
+            OrchardFee::Fixed(10_000),
+        );
+    }
+
+    /// A withdrawal whose outputs leave less than the ZIP 317 fee is rejected.
+    #[test]
+    fn test_build_shielded_bundle_rejects_fee_below_zip317() {
+        let height = BlockHeight::from_u32(4_726_100);
+        let builder = test_builder(
+            zcash_protocol::consensus::Network::TestNetwork,
+            height,
+            height + 100,
+            100_000,
+            49_999,
+        );
+        assert!(build_shielded_bundle(
+            builder,
+            test_recipient(),
+            50_000,
+            MemoBytes::empty(),
+            OrchardFee::Zip317
+        )
+        .is_err());
     }
 
     #[test]
