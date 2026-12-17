@@ -78,6 +78,78 @@ pub fn get_gas_fee(
     }
 }
 
+/// ZIP 317 size in bytes of a standard P2PKH output. ZIP 317 counts transparent
+/// outputs in units of this size (`P2PKH_STANDARD_OUTPUT_SIZE`).
+const ZCASH_P2PKH_OUTPUT_BYTES: u64 = 34;
+
+/// ZIP 317 size in bytes of a post-quantum output
+/// (`zcash_transparent::bundle::pq::OUTPUT_BYTES`).
+const ZCASH_PQ_OUTPUT_BYTES: u64 = 42;
+
+/// Returns the ZIP 317 logical actions of the transparent outputs of a Zcash
+/// transaction with `num_legacy_outputs` P2PKH outputs and `num_pq_outputs`
+/// post-quantum outputs. Pass the result to [`get_gas_fee`] as `num_output`.
+///
+/// ZIP 317 divides the total output size by the size of a P2PKH output and
+/// rounds up, so one PQ output costs as much as two P2PKH outputs.
+pub fn zcash_output_actions(num_legacy_outputs: u64, num_pq_outputs: u64) -> u64 {
+    (num_legacy_outputs * ZCASH_P2PKH_OUTPUT_BYTES + num_pq_outputs * ZCASH_PQ_OUTPUT_BYTES)
+        .div_ceil(ZCASH_P2PKH_OUTPUT_BYTES)
+}
+
+/// The output that pays the recipient of a withdrawal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipientOutput {
+    /// A legacy transparent output (P2PKH, P2SH or `SegWit`).
+    Transparent,
+    /// A Zcash Orchard output, in the shielded bundle of `chain_specific_data`.
+    Orchard,
+    /// A Zcash post-quantum P2SH (Bonsai, ZIP 273) output. The withdrawal names
+    /// it with a PQ output script (see [`address::PQ_OUTPUT_SCRIPT_PREFIX`]).
+    ZcashPq,
+}
+
+impl RecipientOutput {
+    /// Returns the kind of output that pays `address` on `chain`. `orchard`
+    /// tells whether the withdrawal pays a Zcash address through its Orchard
+    /// receiver (see `OmniConnector::get_orchard_mode`).
+    pub fn for_address(chain: ChainKind, address: &str, orchard: bool) -> Result<Self, String> {
+        if orchard {
+            Ok(Self::Orchard)
+        } else if chain == ChainKind::Zcash && contains_pq_address(address)? {
+            Ok(Self::ZcashPq)
+        } else {
+            Ok(Self::Transparent)
+        }
+    }
+}
+
+/// Returns the network fee of a withdrawal with `num_input` inputs, a recipient
+/// output of kind `recipient` and `num_change` change outputs.
+pub fn get_withdraw_gas_fee(
+    chain: ChainKind,
+    num_input: u64,
+    num_change: u64,
+    fee_rate: u64,
+    recipient: RecipientOutput,
+) -> u64 {
+    match recipient {
+        RecipientOutput::Transparent => {
+            get_gas_fee(chain, num_input, 1 + num_change, fee_rate, false)
+        }
+        // The recipient is in the Orchard bundle, and `get_tx_outs_orchard`
+        // merges the change into one transparent output.
+        RecipientOutput::Orchard => get_gas_fee(chain, num_input, 1, fee_rate, true),
+        RecipientOutput::ZcashPq => get_gas_fee(
+            chain,
+            num_input,
+            zcash_output_actions(num_change, 1),
+            fee_rate,
+            false,
+        ),
+    }
+}
+
 #[allow(clippy::implicit_hasher)]
 pub fn choose_utxos(
     amount: u128,
@@ -1016,13 +1088,22 @@ pub fn contains_orchard_address(address: &str) -> Result<bool, String> {
     Ok(zcash_address_receivers(address)?.has_orchard)
 }
 
+/// Whether the Zcash `address` has a P2PKH or P2SH receiver. A post-quantum
+/// receiver does not count; see [`contains_pq_address`].
 pub fn contains_transparent_address(address: &str) -> Result<bool, String> {
     Ok(zcash_address_receivers(address)?.has_transparent)
+}
+
+/// Whether the Zcash `address` is a Unified Address with a post-quantum P2SH
+/// (ZIP 273) receiver.
+pub fn contains_pq_address(address: &str) -> Result<bool, String> {
+    Ok(zcash_address_receivers(address)?.has_pq)
 }
 
 struct ZcashAddressReceivers {
     has_orchard: bool,
     has_transparent: bool,
+    has_pq: bool,
 }
 
 impl zcash_address::TryFromAddress for ZcashAddressReceivers {
@@ -1035,6 +1116,7 @@ impl zcash_address::TryFromAddress for ZcashAddressReceivers {
         Ok(Self {
             has_orchard: false,
             has_transparent: true,
+            has_pq: false,
         })
     }
 
@@ -1045,6 +1127,7 @@ impl zcash_address::TryFromAddress for ZcashAddressReceivers {
         Ok(Self {
             has_orchard: false,
             has_transparent: true,
+            has_pq: false,
         })
     }
 
@@ -1055,6 +1138,7 @@ impl zcash_address::TryFromAddress for ZcashAddressReceivers {
         Ok(Self {
             has_orchard: false,
             has_transparent: true,
+            has_pq: false,
         })
     }
 
@@ -1064,18 +1148,21 @@ impl zcash_address::TryFromAddress for ZcashAddressReceivers {
     ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
         let mut has_orchard = false;
         let mut has_transparent = false;
+        let mut has_pq = false;
         for receiver in data.items() {
             match receiver {
                 unified::Receiver::Orchard(_) => has_orchard = true,
                 unified::Receiver::P2pkh(_) | unified::Receiver::P2sh(_) => {
                     has_transparent = true;
                 }
+                unified::Receiver::PqP2sh(_) => has_pq = true,
                 _ => {}
             }
         }
         Ok(Self {
             has_orchard,
             has_transparent,
+            has_pq,
         })
     }
 }
@@ -1109,6 +1196,196 @@ mod tests {
     // no transparent receiver, so `UTXOAddress::script_pubkey()` cannot derive
     // a transparent script for it.
     const ORCHARD_ONLY_UNIFIED_MAINNET: &str = "u15a97e324mckwx89t0ucxytpd7v3pfzey7daldrk4mwu3u55ej39f6v7myqjxw0e098hnhyp0tvfgfnxj8swt22rl4f77a8wrg9zjynh9dwj20lf232h7yzfr0v53l2s824l22l63xwlxyypnxkx9qq7dd249pj565q7490fey5czu2pm";
+
+    /// Testnet `tutest` address with one Bonsai receiver (commitment `0x5a` x 32).
+    const BONSAI_ONLY_TESTNET: &str = "tutest1tl5hjynp4f4xnuu46qrg6mk5vd8n9aq2ghusycfzasxpp3eztuqllnanlm8nqquga6ezyd0j7vly0d0cjchsr4qy";
+
+    fn orchard_and_bonsai_testnet() -> String {
+        use zcash_address::unified::{Encoding, PqP2shReceiver, PqScheme, Receiver, Revision};
+        use zcash_address::ToAddress;
+        let items = vec![
+            unified::Uitem::Data(Receiver::Orchard([0x22; 43])),
+            unified::Uitem::Data(Receiver::PqP2sh(PqP2shReceiver::from_parts(
+                PqScheme::BONSAI,
+                [0x33; 32],
+            ))),
+        ];
+        let ua = unified::Address::try_from_items(Revision::R2, items).unwrap();
+        zcash_address::ZcashAddress::from_unified(zcash_protocol::consensus::NetworkType::Test, ua)
+            .encode()
+    }
+
+    #[test]
+    fn bonsai_only_address_classification() {
+        assert_eq!(contains_pq_address(BONSAI_ONLY_TESTNET), Ok(true));
+        assert_eq!(contains_transparent_address(BONSAI_ONLY_TESTNET), Ok(false));
+        assert_eq!(contains_orchard_address(BONSAI_ONLY_TESTNET), Ok(false));
+    }
+
+    #[test]
+    fn orchard_and_bonsai_address_classification() {
+        let address = orchard_and_bonsai_testnet();
+        assert_eq!(contains_pq_address(&address), Ok(true));
+        assert_eq!(contains_transparent_address(&address), Ok(false));
+        assert_eq!(contains_orchard_address(&address), Ok(true));
+    }
+
+    #[test]
+    fn legacy_addresses_have_no_pq_receiver() {
+        assert_eq!(contains_pq_address(TRANSPARENT_P2PKH_MAINNET), Ok(false));
+        assert_eq!(contains_pq_address(ORCHARD_ONLY_UNIFIED_MAINNET), Ok(false));
+    }
+
+    #[test]
+    fn recipient_output_for_address() {
+        assert_eq!(
+            RecipientOutput::for_address(ChainKind::Zcash, BONSAI_ONLY_TESTNET, false),
+            Ok(RecipientOutput::ZcashPq)
+        );
+        assert_eq!(
+            RecipientOutput::for_address(ChainKind::Zcash, &orchard_and_bonsai_testnet(), true),
+            Ok(RecipientOutput::Orchard)
+        );
+        assert_eq!(
+            RecipientOutput::for_address(ChainKind::Zcash, &orchard_and_bonsai_testnet(), false),
+            Ok(RecipientOutput::ZcashPq)
+        );
+        assert_eq!(
+            RecipientOutput::for_address(ChainKind::Zcash, TRANSPARENT_P2PKH_MAINNET, false),
+            Ok(RecipientOutput::Transparent)
+        );
+        assert_eq!(
+            RecipientOutput::for_address(
+                ChainKind::Btc,
+                "bc1qtgjgs0vz4ffaez59y64vytjp6034rpezgyh8jt",
+                false
+            ),
+            Ok(RecipientOutput::Transparent)
+        );
+    }
+
+    #[test]
+    fn get_tx_outs_multi_pays_bonsai_recipient_with_pq_output_script() {
+        let mut change_address = vec![0x1D, 0x25];
+        change_address.extend_from_slice(&[0x44; 20]);
+        let change_address = base58::encode_check(&change_address);
+        let outs = get_tx_outs_multi(
+            BONSAI_ONLY_TESTNET,
+            100_000,
+            &change_address,
+            &[50_000],
+            ChainKind::Zcash,
+            Network::Testnet,
+        )
+        .unwrap();
+
+        assert_eq!(outs.len(), 2);
+        let mut expected = vec![0x04, 0x21, 0x01];
+        expected.extend_from_slice(&[0x5a; 32]);
+        assert_eq!(outs[0].script_pubkey.as_bytes(), expected.as_slice());
+        assert_eq!(outs[0].value.to_sat(), 100_000);
+        assert!(outs[1].script_pubkey.is_p2pkh());
+    }
+
+    #[test]
+    fn bonsai_output_costs_two_output_actions() {
+        assert_eq!(zcash_output_actions(0, 1), 2);
+        assert_eq!(zcash_output_actions(1, 1), 3);
+        assert_eq!(zcash_output_actions(2, 1), 4);
+        assert_eq!(zcash_output_actions(2, 0), 2);
+    }
+
+    #[test]
+    fn bonsai_withdrawal_with_one_input_and_change_costs_three_actions() {
+        assert_eq!(
+            get_withdraw_gas_fee(ChainKind::Zcash, 1, 1, 0, RecipientOutput::ZcashPq),
+            15_000
+        );
+        assert_eq!(
+            get_withdraw_gas_fee(ChainKind::Zcash, 1, 1, 0, RecipientOutput::Transparent),
+            10_000
+        );
+    }
+
+    #[test]
+    fn withdraw_gas_fee_keeps_legacy_pricing() {
+        for num_input in 1..=4u64 {
+            for num_change in 0..=2u64 {
+                assert_eq!(
+                    get_withdraw_gas_fee(
+                        ChainKind::Btc,
+                        num_input,
+                        num_change,
+                        2_000,
+                        RecipientOutput::Transparent
+                    ),
+                    get_gas_fee(ChainKind::Btc, num_input, 1 + num_change, 2_000, false)
+                );
+                assert_eq!(
+                    get_withdraw_gas_fee(
+                        ChainKind::Zcash,
+                        num_input,
+                        num_change,
+                        0,
+                        RecipientOutput::Orchard
+                    ),
+                    get_gas_fee(ChainKind::Zcash, num_input, 1, 0, true)
+                );
+            }
+        }
+    }
+
+    /// The Zcash connector requires at least the ZIP 317 fee of the standard rule
+    /// at height 0 (the pre-NU8 rule), with the PQ output at its serialized size.
+    #[test]
+    fn bonsai_withdraw_gas_fee_matches_connector_min_fee() {
+        use zcash_primitives::transaction::fees::{
+            transparent::InputSize,
+            zip317::{FeeRule, P2PKH_STANDARD_OUTPUT_SIZE},
+            FeeRule as _,
+        };
+        use zcash_protocol::consensus::{BlockHeight, MainNetwork};
+
+        assert_eq!(
+            usize::try_from(ZCASH_P2PKH_OUTPUT_BYTES).unwrap(),
+            P2PKH_STANDARD_OUTPUT_SIZE
+        );
+        assert_eq!(
+            usize::try_from(ZCASH_PQ_OUTPUT_BYTES).unwrap(),
+            zcash_transparent::bundle::pq::OUTPUT_BYTES
+        );
+
+        for num_input in 1..=5usize {
+            for num_change in 0..=3usize {
+                let mut output_sizes = vec![P2PKH_STANDARD_OUTPUT_SIZE; num_change];
+                output_sizes.push(zcash_transparent::bundle::pq::OUTPUT_BYTES);
+                let min_fee = FeeRule::standard()
+                    .fee_required(
+                        &MainNetwork,
+                        BlockHeight::from_u32(0),
+                        vec![InputSize::STANDARD_P2PKH; num_input],
+                        output_sizes,
+                        0,
+                        0,
+                        0,
+                        0,
+                    )
+                    .unwrap();
+                let fee = get_withdraw_gas_fee(
+                    ChainKind::Zcash,
+                    num_input as u64,
+                    num_change as u64,
+                    0,
+                    RecipientOutput::ZcashPq,
+                );
+                assert_eq!(
+                    fee,
+                    min_fee.into_u64(),
+                    "in={num_input} change={num_change}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn transparent_p2pkh_address_has_no_orchard() {

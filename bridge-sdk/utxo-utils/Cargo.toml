@@ -1,6 +1,6 @@
 [package]
 name = "utxo-utils"
-version = "0.4.7"
+version = "0.5.0"
 edition = "2021"
 
 [dependencies]
@@ -15,3 +15,7 @@ zcash_protocol.workspace = true
 k256 = "0.13.1"
 orchard.workspace = true
 rand = "0.8"
+
+[dev-dependencies]
+zcash_primitives.workspace = true
+zcash_transparent.workspace = true
