@@ -59,8 +59,8 @@ use utxo_bridge_client::{
     UTXOBridgeClient,
 };
 use utxo_utils::{
-    get_gas_fee, get_withdraw_gas_fee, ActiveManagementPlan, RecipientOutput,
-    WithdrawSelectionOverrides, WithdrawSelectionParams, UTXO,
+    get_withdraw_gas_fee, ActiveManagementPlan, RecipientOutput, WithdrawSelectionOverrides,
+    WithdrawSelectionParams, UTXO,
 };
 use wormhole_bridge_client::WormholeBridgeClient;
 
@@ -1435,7 +1435,7 @@ impl OmniConnector {
         let enable_orchard = self.get_orchard_mode(&target_btc_address, chain)?;
         validate_zcash_memo_usage(chain, enable_orchard, memo.as_deref())?;
         let recipient_output =
-            withdraw_recipient_output(chain, &target_btc_address, enable_orchard)?;
+            withdraw_recipient_output(chain, &target_btc_address, enable_orchard, self.network()?)?;
         let utxo_bridge_client = self.utxo_bridge_client(chain)?;
         let fee_rate = utxo_bridge_client.get_fee_rate().await?;
 
@@ -1799,14 +1799,14 @@ impl OmniConnector {
             None => utxo_bridge_client.get_fee_rate().await?,
         };
 
-        let gas_fee = get_gas_fee(
+        let gas_fee = get_withdraw_gas_fee(
             chain,
             u64::try_from(btc_pending_info.vutxos.len()).map_err(|e| {
                 BridgeSdkError::UnknownError(format!("UTXO length unexpectedly large: {e}"))
             })?,
-            2,
+            1,
             fee_rate,
-            false,
+            RecipientOutput::transparent(target_address_script_pubkey.clone()),
         );
 
         let net_amount = u64::try_from(
@@ -4706,7 +4706,7 @@ impl OmniConnector {
         utxos: Option<HashMap<String, UTXO>>,
     ) -> Result<BtcTransferDraft> {
         let recipient_output =
-            withdraw_recipient_output(chain, &target_btc_address, enable_orchard)?;
+            withdraw_recipient_output(chain, &target_btc_address, enable_orchard, self.network()?)?;
         let near_bridge_client = self.near_bridge_client()?;
 
         let utxo_bridge_client = self.utxo_bridge_client(chain)?;
@@ -4920,8 +4920,9 @@ fn withdraw_recipient_output(
     chain: ChainKind,
     target_btc_address: &str,
     enable_orchard: bool,
+    network: Network,
 ) -> Result<RecipientOutput> {
-    RecipientOutput::for_address(chain, target_btc_address, enable_orchard)
+    RecipientOutput::for_address(chain, target_btc_address, enable_orchard, network)
         .map_err(|err| BridgeSdkError::InvalidArgument(format!("Invalid address: {err}")))
 }
 
@@ -5131,7 +5132,13 @@ mod tests {
                 .unwrap();
             assert!(!orchard, "enable_orchard = {enable_orchard:?}");
             assert_eq!(
-                withdraw_recipient_output(ChainKind::Zcash, BONSAI_ONLY_TESTNET, orchard).unwrap(),
+                withdraw_recipient_output(
+                    ChainKind::Zcash,
+                    BONSAI_ONLY_TESTNET,
+                    orchard,
+                    Network::Testnet
+                )
+                .unwrap(),
                 RecipientOutput::ZcashPq
             );
         }
@@ -5148,7 +5155,8 @@ mod tests {
                 .unwrap();
             assert!(orchard, "enable_orchard = {enable_orchard:?}");
             assert_eq!(
-                withdraw_recipient_output(ChainKind::Zcash, &address, orchard).unwrap(),
+                withdraw_recipient_output(ChainKind::Zcash, &address, orchard, Network::Testnet)
+                    .unwrap(),
                 RecipientOutput::Orchard
             );
         }

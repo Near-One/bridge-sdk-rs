@@ -14,6 +14,13 @@ use std::collections::HashMap;
 use zcash_address::unified;
 use zcash_address::unified::Container;
 use zcash_address::unified::Encoding;
+use zcash_primitives::transaction::fees::{
+    transparent::InputSize,
+    zip317::{FeeRule, P2PKH_STANDARD_OUTPUT_SIZE},
+    FeeRule as _,
+};
+use zcash_protocol::consensus::{BlockHeight, MainNetwork};
+use zcash_transparent::bundle::pq::OUTPUT_BYTES as PQ_OUTPUT_BYTES;
 
 #[serde_as]
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug)]
@@ -59,6 +66,25 @@ pub fn utxo_to_input_points(utxos: Vec<(String, UTXO)>) -> Result<Vec<InputPoint
         .collect())
 }
 
+/// Virtual size in vbytes of the fixed part of a `SegWit` transaction: version,
+/// input and output counts, lock time and the `SegWit` marker, rounded up.
+const BTC_TX_OVERHEAD_VSIZE: u64 = 12;
+
+/// Virtual size in vbytes of a P2WPKH input. Every bridge UTXO is P2WPKH.
+const BTC_P2WPKH_INPUT_VSIZE: u64 = 68;
+
+/// Size in bytes of a P2WPKH output. The bridge's change address is P2WPKH.
+const BTC_P2WPKH_OUTPUT_SIZE: u64 = 31;
+
+/// Flat amount in satoshis that every Bitcoin fee adds on top of the fee rate.
+const BTC_FEE_MARGIN: u64 = 141;
+
+/// Returns the network fee of a transaction with `num_input` inputs and
+/// `num_output` outputs that pay the bridge's change address.
+///
+/// - Bitcoin: see [`btc_gas_fee`]. `fee_rate` is in satoshis per 1,024 vbytes.
+/// - Zcash: see [`zcash_gas_fee`]. `orchard` adds one Orchard action, and
+///   `fee_rate` is ignored.
 pub fn get_gas_fee(
     chain: ChainKind,
     num_input: u64,
@@ -67,41 +93,76 @@ pub fn get_gas_fee(
     orchard: bool,
 ) -> u64 {
     if chain == ChainKind::Zcash {
-        let mut fee = 5000 * std::cmp::max(num_input, num_output);
-        if orchard {
-            fee += 5000;
-        }
-        fee
+        zcash_gas_fee(
+            num_input,
+            to_usize(num_output).saturating_mul(P2PKH_STANDARD_OUTPUT_SIZE),
+            usize::from(orchard),
+        )
     } else {
-        let tx_size = 12 + num_input * 68 + num_output * 31;
-        (fee_rate * tx_size / 1024) + 141
+        btc_gas_fee(
+            num_input,
+            num_output.saturating_mul(BTC_P2WPKH_OUTPUT_SIZE),
+            fee_rate,
+        )
     }
 }
 
-/// ZIP 317 size in bytes of a standard P2PKH output. ZIP 317 counts transparent
-/// outputs in units of this size (`P2PKH_STANDARD_OUTPUT_SIZE`).
-const ZCASH_P2PKH_OUTPUT_BYTES: u64 = 34;
-
-/// ZIP 317 size in bytes of a post-quantum output
-/// (`zcash_transparent::bundle::pq::OUTPUT_BYTES`).
-const ZCASH_PQ_OUTPUT_BYTES: u64 = 42;
-
-/// Returns the ZIP 317 logical actions of the transparent outputs of a Zcash
-/// transaction with `num_legacy_outputs` P2PKH outputs and `num_pq_outputs`
-/// post-quantum outputs. Pass the result to [`get_gas_fee`] as `num_output`.
+/// Returns the Bitcoin network fee of a transaction with `num_input` P2WPKH
+/// inputs and outputs of `output_size` bytes in total, at `fee_rate` satoshis
+/// per 1,024 vbytes, plus a flat [`BTC_FEE_MARGIN`].
 ///
-/// ZIP 317 divides the total output size by the size of a P2PKH output and
-/// rounds up, so one PQ output costs as much as two P2PKH outputs.
-pub fn zcash_output_actions(num_legacy_outputs: u64, num_pq_outputs: u64) -> u64 {
-    (num_legacy_outputs * ZCASH_P2PKH_OUTPUT_BYTES + num_pq_outputs * ZCASH_PQ_OUTPUT_BYTES)
-        .div_ceil(ZCASH_P2PKH_OUTPUT_BYTES)
+/// The bridge API's `/api/v3/btc/fee-rate` serves the rate in this unit
+/// (sat/vB times 1,024) and prices its own fee quotes with the same formula,
+/// so change the unit in both places together.
+fn btc_gas_fee(num_input: u64, output_size: u64, fee_rate: u64) -> u64 {
+    let vsize = BTC_TX_OVERHEAD_VSIZE
+        .saturating_add(num_input.saturating_mul(BTC_P2WPKH_INPUT_VSIZE))
+        .saturating_add(output_size);
+    (fee_rate.saturating_mul(vsize) / 1024).saturating_add(BTC_FEE_MARGIN)
+}
+
+/// Returns the fee that the Zcash connector requires of a transaction with
+/// `num_input` P2PKH inputs, transparent outputs of `transparent_output_size`
+/// bytes in total and `shielded_action_count` Orchard (or Ironwood) actions.
+///
+/// This mirrors the connector's `zip317_min_fee`: the standard ZIP 317 rule at
+/// height 0 on mainnet. At height 0 the rule charges 5,000 zatoshis per logical
+/// action, with at least 2 actions, and counts 150 bytes per legacy input, on
+/// every network. Do not pass the real height: from ZIP 2009 on, the rule
+/// charges 1,000 zatoshis per action, less than the connector requires, and the
+/// connector would reject the withdrawal.
+///
+/// Returns `u64::MAX` if the fee overflows, so that no budget covers it.
+pub fn zcash_gas_fee(
+    num_input: u64,
+    transparent_output_size: usize,
+    shielded_action_count: usize,
+) -> u64 {
+    FeeRule::standard()
+        .fee_required(
+            &MainNetwork,
+            BlockHeight::from_u32(0),
+            std::iter::repeat_n(InputSize::STANDARD_P2PKH, to_usize(num_input)),
+            // ZIP 317 only uses the total size of the transparent outputs.
+            [transparent_output_size],
+            0,
+            0,
+            shielded_action_count,
+            0,
+        )
+        .map_or(u64::MAX, u64::from)
+}
+
+fn to_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 /// The output that pays the recipient of a withdrawal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecipientOutput {
-    /// A legacy transparent output (P2PKH, P2SH or `SegWit`).
-    Transparent,
+    /// A transparent output (P2PKH, P2SH, `SegWit` or Taproot) of
+    /// `output_size` bytes: the value, the script length and the script.
+    Transparent { output_size: usize },
     /// A Zcash Orchard output, in the shielded bundle of `chain_specific_data`.
     Orchard,
     /// A Zcash post-quantum P2SH (Bonsai, ZIP 273) output. The withdrawal names
@@ -110,17 +171,34 @@ pub enum RecipientOutput {
 }
 
 impl RecipientOutput {
-    /// Returns the kind of output that pays `address` on `chain`. `orchard`
-    /// tells whether the withdrawal pays a Zcash address through its Orchard
-    /// receiver (see `OmniConnector::get_orchard_mode`).
-    pub fn for_address(chain: ChainKind, address: &str, orchard: bool) -> Result<Self, String> {
-        if orchard {
-            Ok(Self::Orchard)
-        } else if chain == ChainKind::Zcash && contains_pq_address(address)? {
-            Ok(Self::ZcashPq)
-        } else {
-            Ok(Self::Transparent)
+    /// A transparent output that pays `script_pubkey`.
+    pub fn transparent(script_pubkey: ScriptBuf) -> Self {
+        Self::Transparent {
+            output_size: TxOut {
+                value: Amount::ZERO,
+                script_pubkey,
+            }
+            .size(),
         }
+    }
+
+    /// Returns the output that pays `address` on `chain`. `orchard` tells
+    /// whether the withdrawal pays a Zcash address through its Orchard receiver
+    /// (see `OmniConnector::get_orchard_mode`).
+    pub fn for_address(
+        chain: ChainKind,
+        address: &str,
+        orchard: bool,
+        network: Network,
+    ) -> Result<Self, String> {
+        if orchard {
+            return Ok(Self::Orchard);
+        }
+        if chain == ChainKind::Zcash && contains_pq_address(address)? {
+            return Ok(Self::ZcashPq);
+        }
+        let script_pubkey = UTXOAddress::parse(address, chain, network)?.script_pubkey()?;
+        Ok(Self::transparent(script_pubkey))
     }
 }
 
@@ -133,21 +211,37 @@ pub fn get_withdraw_gas_fee(
     fee_rate: u64,
     recipient: RecipientOutput,
 ) -> u64 {
-    match recipient {
-        RecipientOutput::Transparent => {
-            get_gas_fee(chain, num_input, 1 + num_change, fee_rate, false)
-        }
-        // The recipient is in the Orchard bundle, and `get_tx_outs_orchard`
-        // merges the change into one transparent output.
-        RecipientOutput::Orchard => get_gas_fee(chain, num_input, 1, fee_rate, true),
-        RecipientOutput::ZcashPq => get_gas_fee(
-            chain,
-            num_input,
-            zcash_output_actions(num_change, 1),
-            fee_rate,
-            false,
-        ),
+    if chain == ChainKind::Zcash {
+        let change_size = to_usize(num_change).saturating_mul(P2PKH_STANDARD_OUTPUT_SIZE);
+        return match recipient {
+            RecipientOutput::Transparent { output_size } => {
+                zcash_gas_fee(num_input, output_size.saturating_add(change_size), 0)
+            }
+            // The recipient is the only action of the Orchard bundle, and
+            // `get_tx_outs_orchard` merges the change into one output.
+            RecipientOutput::Orchard => zcash_gas_fee(
+                num_input,
+                P2PKH_STANDARD_OUTPUT_SIZE * usize::from(num_change > 0),
+                1,
+            ),
+            RecipientOutput::ZcashPq => {
+                zcash_gas_fee(num_input, PQ_OUTPUT_BYTES.saturating_add(change_size), 0)
+            }
+        };
     }
+
+    let recipient_size = match recipient {
+        RecipientOutput::Transparent { output_size } => {
+            u64::try_from(output_size).unwrap_or(u64::MAX)
+        }
+        // Orchard and post-quantum outputs exist only on Zcash.
+        RecipientOutput::Orchard | RecipientOutput::ZcashPq => BTC_P2WPKH_OUTPUT_SIZE,
+    };
+    btc_gas_fee(
+        num_input,
+        recipient_size.saturating_add(num_change.saturating_mul(BTC_P2WPKH_OUTPUT_SIZE)),
+        fee_rate,
+    )
 }
 
 #[allow(clippy::implicit_hasher)]
@@ -1238,29 +1332,19 @@ mod tests {
 
     #[test]
     fn recipient_output_for_address() {
+        let testnet = Network::Testnet;
         assert_eq!(
-            RecipientOutput::for_address(ChainKind::Zcash, BONSAI_ONLY_TESTNET, false),
+            RecipientOutput::for_address(ChainKind::Zcash, BONSAI_ONLY_TESTNET, false, testnet),
             Ok(RecipientOutput::ZcashPq)
         );
+        let orchard_and_bonsai = orchard_and_bonsai_testnet();
         assert_eq!(
-            RecipientOutput::for_address(ChainKind::Zcash, &orchard_and_bonsai_testnet(), true),
+            RecipientOutput::for_address(ChainKind::Zcash, &orchard_and_bonsai, true, testnet),
             Ok(RecipientOutput::Orchard)
         );
         assert_eq!(
-            RecipientOutput::for_address(ChainKind::Zcash, &orchard_and_bonsai_testnet(), false),
+            RecipientOutput::for_address(ChainKind::Zcash, &orchard_and_bonsai, false, testnet),
             Ok(RecipientOutput::ZcashPq)
-        );
-        assert_eq!(
-            RecipientOutput::for_address(ChainKind::Zcash, TRANSPARENT_P2PKH_MAINNET, false),
-            Ok(RecipientOutput::Transparent)
-        );
-        assert_eq!(
-            RecipientOutput::for_address(
-                ChainKind::Btc,
-                "bc1qtgjgs0vz4ffaez59y64vytjp6034rpezgyh8jt",
-                false
-            ),
-            Ok(RecipientOutput::Transparent)
         );
     }
 
@@ -1287,39 +1371,77 @@ mod tests {
         assert!(outs[1].script_pubkey.is_p2pkh());
     }
 
+    /// Recipient outputs of each size the fee tests use.
+    const P2PKH: RecipientOutput = RecipientOutput::Transparent { output_size: 34 };
+    const P2SH: RecipientOutput = RecipientOutput::Transparent { output_size: 32 };
+    const P2WPKH: RecipientOutput = RecipientOutput::Transparent { output_size: 31 };
+    const P2TR: RecipientOutput = RecipientOutput::Transparent { output_size: 43 };
+
+    /// Fees the Zcash connector requires: 5,000 zatoshis per ZIP 317 logical
+    /// action, at least 2 actions. Output actions are the total output size over
+    /// 34 bytes, rounded up; an Orchard action adds one.
     #[test]
-    fn bonsai_output_costs_two_output_actions() {
-        assert_eq!(zcash_output_actions(0, 1), 2);
-        assert_eq!(zcash_output_actions(1, 1), 3);
-        assert_eq!(zcash_output_actions(2, 1), 4);
-        assert_eq!(zcash_output_actions(2, 0), 2);
+    fn zcash_withdraw_gas_fee_matches_connector_min_fee() {
+        let zcash = ChainKind::Zcash;
+        let cases = [
+            // (inputs, change outputs, recipient, fee)
+            // 1 action, raised to the 2 grace actions.
+            (1, 0, P2PKH, 10_000),
+            (1, 0, P2SH, 10_000),
+            (1, 1, P2PKH, 10_000),
+            (3, 1, P2PKH, 15_000),
+            // P2SH (32) + 2 x P2PKH (34) = 100 bytes: 3 actions.
+            (1, 2, P2SH, 15_000),
+            // PQ (42) alone: 2 actions; with one change (76 bytes): 3 actions.
+            (1, 0, RecipientOutput::ZcashPq, 10_000),
+            (1, 1, RecipientOutput::ZcashPq, 15_000),
+            (2, 2, RecipientOutput::ZcashPq, 20_000),
+            // Orchard: max(inputs, merged change) + 1 action.
+            (1, 0, RecipientOutput::Orchard, 10_000),
+            (1, 1, RecipientOutput::Orchard, 10_000),
+            (3, 2, RecipientOutput::Orchard, 20_000),
+        ];
+        for (num_input, num_change, recipient, fee) in cases {
+            assert_eq!(
+                get_withdraw_gas_fee(zcash, num_input, num_change, 0, recipient),
+                fee,
+                "in={num_input} change={num_change} recipient={recipient:?}"
+            );
+        }
+
+        // Active management: a merge into one output and a split of one input.
+        assert_eq!(get_gas_fee(zcash, 25, 1, 0, false), 125_000);
+        assert_eq!(get_gas_fee(zcash, 1, 10, 0, false), 50_000);
+        assert_eq!(get_gas_fee(zcash, 1, 1, 0, false), 10_000);
     }
 
     #[test]
-    fn bonsai_withdrawal_with_one_input_and_change_costs_three_actions() {
+    fn btc_gas_fee_reads_fee_rate_per_1024_vbytes() {
+        // 10 sat/vB. 12 + 68 + 2 x 31 = 142 vB, plus the 141 sat margin.
+        let fee_rate = 10 * 1024;
+        assert_eq!(get_gas_fee(ChainKind::Btc, 1, 2, fee_rate, false), 1_561);
         assert_eq!(
-            get_withdraw_gas_fee(ChainKind::Zcash, 1, 1, 0, RecipientOutput::ZcashPq),
-            15_000
+            get_withdraw_gas_fee(ChainKind::Btc, 1, 1, fee_rate, P2WPKH),
+            1_561
         );
+        // A Taproot recipient output is 43 bytes: 154 vB.
         assert_eq!(
-            get_withdraw_gas_fee(ChainKind::Zcash, 1, 1, 0, RecipientOutput::Transparent),
-            10_000
+            get_withdraw_gas_fee(ChainKind::Btc, 1, 1, fee_rate, P2TR),
+            1_681
         );
     }
 
     #[test]
-    fn withdraw_gas_fee_keeps_legacy_pricing() {
+    fn withdraw_gas_fee_matches_get_gas_fee_for_standard_outputs() {
         for num_input in 1..=4u64 {
             for num_change in 0..=2u64 {
                 assert_eq!(
-                    get_withdraw_gas_fee(
-                        ChainKind::Btc,
-                        num_input,
-                        num_change,
-                        2_000,
-                        RecipientOutput::Transparent
-                    ),
+                    get_withdraw_gas_fee(ChainKind::Btc, num_input, num_change, 2_000, P2WPKH),
                     get_gas_fee(ChainKind::Btc, num_input, 1 + num_change, 2_000, false)
+                );
+                assert_eq!(
+                    get_withdraw_gas_fee(ChainKind::Zcash, num_input, num_change, 0, P2PKH),
+                    get_gas_fee(ChainKind::Zcash, num_input, 1 + num_change, 0, false)
                 );
                 assert_eq!(
                     get_withdraw_gas_fee(
@@ -1335,56 +1457,33 @@ mod tests {
         }
     }
 
-    /// The Zcash connector requires at least the ZIP 317 fee of the standard rule
-    /// at height 0 (the pre-NU8 rule), with the PQ output at its serialized size.
     #[test]
-    fn bonsai_withdraw_gas_fee_matches_connector_min_fee() {
-        use zcash_primitives::transaction::fees::{
-            transparent::InputSize,
-            zip317::{FeeRule, P2PKH_STANDARD_OUTPUT_SIZE},
-            FeeRule as _,
-        };
-        use zcash_protocol::consensus::{BlockHeight, MainNetwork};
-
-        assert_eq!(
-            usize::try_from(ZCASH_P2PKH_OUTPUT_BYTES).unwrap(),
-            P2PKH_STANDARD_OUTPUT_SIZE
-        );
-        assert_eq!(
-            usize::try_from(ZCASH_PQ_OUTPUT_BYTES).unwrap(),
-            zcash_transparent::bundle::pq::OUTPUT_BYTES
-        );
-
-        for num_input in 1..=5usize {
-            for num_change in 0..=3usize {
-                let mut output_sizes = vec![P2PKH_STANDARD_OUTPUT_SIZE; num_change];
-                output_sizes.push(zcash_transparent::bundle::pq::OUTPUT_BYTES);
-                let min_fee = FeeRule::standard()
-                    .fee_required(
-                        &MainNetwork,
-                        BlockHeight::from_u32(0),
-                        vec![InputSize::STANDARD_P2PKH; num_input],
-                        output_sizes,
-                        0,
-                        0,
-                        0,
-                        0,
-                    )
-                    .unwrap();
-                let fee = get_withdraw_gas_fee(
-                    ChainKind::Zcash,
-                    num_input as u64,
-                    num_change as u64,
-                    0,
-                    RecipientOutput::ZcashPq,
-                );
-                assert_eq!(
-                    fee,
-                    min_fee.into_u64(),
-                    "in={num_input} change={num_change}"
-                );
-            }
+    fn recipient_output_has_the_size_of_the_address_script() {
+        let cases = [
+            (
+                ChainKind::Btc,
+                "bc1qtgjgs0vz4ffaez59y64vytjp6034rpezgyh8jt",
+                P2WPKH,
+            ),
+            (
+                ChainKind::Btc,
+                "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
+                P2TR,
+            ),
+            (ChainKind::Zcash, TRANSPARENT_P2PKH_MAINNET, P2PKH),
+        ];
+        for (chain, address, expected) in cases {
+            assert_eq!(
+                RecipientOutput::for_address(chain, address, false, Network::Mainnet),
+                Ok(expected),
+                "{address}"
+            );
         }
+        let t3 = synthetic_t3_mainnet([7; 20]);
+        assert_eq!(
+            RecipientOutput::for_address(ChainKind::Zcash, &t3, false, Network::Mainnet),
+            Ok(P2SH)
+        );
     }
 
     #[test]

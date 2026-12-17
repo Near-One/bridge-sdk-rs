@@ -240,6 +240,9 @@ impl<T: UTXOChain> UTXOBridgeClient<T> {
         })
     }
 
+    /// Returns the fee rate for confirmation within 2 blocks, in satoshis per
+    /// 1,024 vbytes: the unit of `utxo_utils::get_gas_fee` and of the bridge
+    /// API's `/api/v3/btc/fee-rate`. Zcash fees do not depend on a rate.
     pub async fn get_fee_rate(&self) -> Result<u64, UtxoClientError> {
         if T::is_zcash() {
             return Ok(1000);
@@ -278,13 +281,16 @@ impl<T: UTXOChain> UTXOBridgeClient<T> {
                 ))
             })?;
 
-        Ok(result
+        // `estimatesmartfee` returns BTC per 1,000 vbytes. Round up, so the
+        // fee never falls below the estimate.
+        let sat_per_kvb = result
             .fee_rate
             .ok_or(UtxoClientError::RpcError(format!(
                 "Failed to estimate fee_rate: {:?}",
                 result.errors
             )))?
-            .to_sat())
+            .to_sat();
+        Ok(sat_per_kvb.saturating_mul(1024).div_ceil(1000))
     }
 
     pub async fn send_tx(&self, tx_bytes: &[u8]) -> Result<String, UtxoClientError> {

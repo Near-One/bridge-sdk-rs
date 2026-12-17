@@ -394,6 +394,9 @@ fn find_balance_eq(slice: &[(String, UTXO)], target: u128) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// A P2WPKH recipient output (31 bytes), the size the fee tests assume.
+    const P2WPKH_RECIPIENT: RecipientOutput = RecipientOutput::Transparent { output_size: 31 };
+
     fn mk_utxo(idx: usize, balance: u64) -> (String, UTXO) {
         (
             format!("{idx:064x}@0"),
@@ -538,7 +541,7 @@ mod tests {
                 chain,
                 fee_rate,
                 budget,
-                RecipientOutput::Transparent,
+                P2WPKH_RECIPIENT,
                 0,
             ) {
                 Ok(sel) => {
@@ -575,7 +578,7 @@ mod tests {
             chain,
             fee_rate,
             200_000,
-            RecipientOutput::Transparent,
+            P2WPKH_RECIPIENT,
             0,
         )
         .expect("large-budget selection");
@@ -588,7 +591,7 @@ mod tests {
             chain,
             fee_rate,
             3_000,
-            RecipientOutput::Transparent,
+            P2WPKH_RECIPIENT,
             0,
         )
         .expect("small-budget selection");
@@ -636,7 +639,7 @@ mod tests {
             chain,
             fee_rate,
             max_gas_fee,
-            RecipientOutput::Transparent,
+            P2WPKH_RECIPIENT,
             0,
         )
         .expect("budget=1600 is feasible — real selection has 2 outputs, not the worst-case 6");
@@ -674,7 +677,7 @@ mod tests {
             chain,
             0,
             10_000,
-            RecipientOutput::Transparent,
+            RecipientOutput::Transparent { output_size: 34 },
             change_reserve,
         )
         .expect("two inputs and one change fit 10_000 for a transparent recipient");
@@ -733,7 +736,7 @@ mod tests {
             chain,
             fee_rate,
             100,
-            RecipientOutput::Transparent,
+            P2WPKH_RECIPIENT,
             0,
         );
         assert!(res.is_err(), "expected Err for tiny budget, got {res:?}");
@@ -776,7 +779,7 @@ mod tests {
             chain,
             fee_rate,
             200_000,
-            RecipientOutput::Transparent,
+            P2WPKH_RECIPIENT,
             0,
         );
         assert!(
@@ -811,7 +814,7 @@ mod tests {
                 chain,
                 fee_rate,
                 budget,
-                RecipientOutput::Transparent,
+                P2WPKH_RECIPIENT,
                 0,
             ) {
                 assert!(
@@ -847,7 +850,7 @@ mod tests {
             chain,
             fee_rate,
             max_gas_fee,
-            RecipientOutput::Transparent,
+            P2WPKH_RECIPIENT,
             change_reserve,
         )
         .expect("selection with RBF reserve should succeed");
@@ -901,7 +904,7 @@ mod tests {
             chain,
             fee_rate,
             200_000,
-            RecipientOutput::Transparent,
+            P2WPKH_RECIPIENT,
             20_000_000,
         );
         assert!(res.is_err(), "unsatisfiable reserve must Err, got {res:?}");
