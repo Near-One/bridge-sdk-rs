@@ -3678,25 +3678,26 @@ impl OmniConnector {
         let has_orchard = utxo_utils::contains_orchard_address(target_btc_address)
             .map_err(|err| BridgeSdkError::InvalidArgument(format!("Invalid address: {err}")))?;
 
-        // A post-quantum (Bonsai) receiver is paid by an ordinary output, like a
-        // transparent one. ZIP 316 forbids it next to a P2PKH or P2SH receiver.
         let has_transparent = utxo_utils::contains_transparent_address(target_btc_address)
-            .map_err(|err| BridgeSdkError::InvalidArgument(format!("Invalid address: {err}")))?
-            || utxo_utils::contains_pq_address(target_btc_address).map_err(|err| {
-                BridgeSdkError::InvalidArgument(format!("Invalid address: {err}"))
-            })?;
+            .map_err(|err| BridgeSdkError::InvalidArgument(format!("Invalid address: {err}")))?;
 
-        // With both an Orchard and a transparent or Bonsai receiver, `enable_orchard`
-        // picks the pool, so both kinds of address behave the same.
-        let enable_orchard = match (has_orchard, has_transparent) {
-            (false, false) => {
+        let has_pq = utxo_utils::contains_pq_address(target_btc_address)
+            .map_err(|err| BridgeSdkError::InvalidArgument(format!("Invalid address: {err}")))?;
+
+        // An Orchard receiver next to a post-quantum (Bonsai) one is always paid
+        // through Orchard: Orchard works on every branch, while the connector
+        // accepts a PQ output only from NU8 on. ZIP 316 forbids a PQ receiver
+        // next to a P2PKH or P2SH receiver, so `enable_orchard` only decides
+        // between Orchard and transparent.
+        let enable_orchard = match (has_orchard, has_transparent, has_pq) {
+            (false, false, false) => {
                 return Err(BridgeSdkError::InvalidArgument(
                     "Address has no Orchard, transparent or post-quantum receiver".to_string(),
                 ));
             }
-            (false, true) => false,
-            (true, false) => true,
-            (true, true) => self.enable_orchard.unwrap_or(false),
+            (true, true, _) => self.enable_orchard.unwrap_or(false),
+            (true, false, _) => true,
+            (false, _, _) => false,
         };
 
         Ok(enable_orchard)
@@ -5136,24 +5137,19 @@ mod tests {
         }
     }
 
+    /// An Orchard+Bonsai address is paid through Orchard whatever
+    /// `enable_orchard` says: the connector rejects a PQ output before NU8.
     #[test]
-    fn orchard_and_bonsai_address_follows_enable_orchard() {
+    fn orchard_and_bonsai_address_is_paid_through_orchard() {
         let address = orchard_and_bonsai_testnet();
-        for (enable_orchard, expected_orchard, expected_output) in [
-            (None, false, RecipientOutput::ZcashPq),
-            (Some(false), false, RecipientOutput::ZcashPq),
-            (Some(true), true, RecipientOutput::Orchard),
-        ] {
+        for enable_orchard in [None, Some(false), Some(true)] {
             let orchard = connector_with_orchard(enable_orchard)
                 .get_orchard_mode(&address, ChainKind::Zcash)
                 .unwrap();
-            assert_eq!(
-                orchard, expected_orchard,
-                "enable_orchard = {enable_orchard:?}"
-            );
+            assert!(orchard, "enable_orchard = {enable_orchard:?}");
             assert_eq!(
                 withdraw_recipient_output(ChainKind::Zcash, &address, orchard).unwrap(),
-                expected_output
+                RecipientOutput::Orchard
             );
         }
     }
