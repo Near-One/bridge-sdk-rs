@@ -59,7 +59,8 @@ use utxo_bridge_client::{
     UTXOBridgeClient,
 };
 use utxo_utils::{
-    get_gas_fee, ActiveManagementPlan, WithdrawSelectionOverrides, WithdrawSelectionParams, UTXO,
+    get_withdraw_gas_fee, ActiveManagementPlan, RecipientOutput, WithdrawSelectionOverrides,
+    WithdrawSelectionParams, UTXO,
 };
 use wormhole_bridge_client::WormholeBridgeClient;
 
@@ -1433,6 +1434,8 @@ impl OmniConnector {
     ) -> Result<CryptoHash> {
         let enable_orchard = self.get_orchard_mode(&target_btc_address, chain)?;
         validate_zcash_memo_usage(chain, enable_orchard, memo.as_deref())?;
+        let recipient_output =
+            withdraw_recipient_output(chain, &target_btc_address, enable_orchard, self.network()?)?;
         let utxo_bridge_client = self.utxo_bridge_client(chain)?;
         let fee_rate = utxo_bridge_client.get_fee_rate().await?;
 
@@ -1464,17 +1467,12 @@ impl OmniConnector {
                 BridgeSdkError::UtxoManagementError(format!("Error on get input points: {e}"))
             })?;
 
-        let num_outputs: u64 = if enable_orchard {
-            1
-        } else {
-            1 + selection.change_amounts.len() as u64
-        };
-        let gas_fee: u128 = get_gas_fee(
+        let gas_fee: u128 = get_withdraw_gas_fee(
             chain,
             selection.selected.len().try_into().unwrap(),
-            num_outputs,
+            selection.change_amounts.len().try_into().unwrap(),
             fee_rate,
-            enable_orchard,
+            recipient_output,
         )
         .into();
 
@@ -1801,14 +1799,14 @@ impl OmniConnector {
             None => utxo_bridge_client.get_fee_rate().await?,
         };
 
-        let gas_fee = get_gas_fee(
+        let gas_fee = get_withdraw_gas_fee(
             chain,
             u64::try_from(btc_pending_info.vutxos.len()).map_err(|e| {
                 BridgeSdkError::UnknownError(format!("UTXO length unexpectedly large: {e}"))
             })?,
-            2,
+            1,
             fee_rate,
-            false,
+            RecipientOutput::transparent(target_address_script_pubkey.clone()),
         );
 
         let net_amount = u64::try_from(
@@ -3683,15 +3681,24 @@ impl OmniConnector {
         let has_transparent = utxo_utils::contains_transparent_address(target_btc_address)
             .map_err(|err| BridgeSdkError::InvalidArgument(format!("Invalid address: {err}")))?;
 
-        let enable_orchard = match (has_orchard, has_transparent) {
+        let has_pq = utxo_utils::contains_pq_address(target_btc_address)
+            .map_err(|err| BridgeSdkError::InvalidArgument(format!("Invalid address: {err}")))?;
+
+        // A post-quantum (Bonsai) receiver is a public receiver like a P2PKH or
+        // P2SH one: next to an Orchard receiver, `enable_orchard` picks between
+        // them. ZIP 316 forbids a PQ receiver next to a P2PKH or P2SH receiver.
+        // The connector accepts a PQ output only from NU8 on
+        // (`ERR_PQ_OUTPUT_BEFORE_NU8`).
+        let has_public = has_transparent || has_pq;
+        let enable_orchard = match (has_orchard, has_public) {
             (false, false) => {
                 return Err(BridgeSdkError::InvalidArgument(
-                    "Address contains neither orchard nor transparent components".to_string(),
+                    "Address has no Orchard, transparent or post-quantum receiver".to_string(),
                 ));
             }
-            (false, true) => false,
-            (true, false) => true,
             (true, true) => self.enable_orchard.unwrap_or(false),
+            (true, false) => true,
+            (false, true) => false,
         };
 
         Ok(enable_orchard)
@@ -4699,6 +4706,8 @@ impl OmniConnector {
         // pulling the full set from the NEAR connector.
         utxos: Option<HashMap<String, UTXO>>,
     ) -> Result<BtcTransferDraft> {
+        let recipient_output =
+            withdraw_recipient_output(chain, &target_btc_address, enable_orchard, self.network()?)?;
         let near_bridge_client = self.near_bridge_client()?;
 
         let utxo_bridge_client = self.utxo_bridge_client(chain)?;
@@ -4729,7 +4738,7 @@ impl OmniConnector {
                     chain,
                     fee_rate,
                     budget,
-                    enable_orchard,
+                    recipient_output,
                     change_reserve.unwrap_or(0),
                 )
             }
@@ -4751,17 +4760,12 @@ impl OmniConnector {
                 BridgeSdkError::UtxoManagementError(format!("Error on get input points: {e}"))
             })?;
 
-        let num_outputs: u64 = if enable_orchard {
-            1
-        } else {
-            1 + selection.change_amounts.len() as u64
-        };
-        let gas_fee: u128 = get_gas_fee(
+        let gas_fee: u128 = get_withdraw_gas_fee(
             chain,
             selection.selected.len().try_into().unwrap(),
-            num_outputs,
+            selection.change_amounts.len().try_into().unwrap(),
             fee_rate,
-            enable_orchard,
+            recipient_output,
         )
         .into();
 
@@ -4910,6 +4914,17 @@ fn fin_transfer_as_dao_args_mismatches(
     }
 
     Ok(mismatches)
+}
+
+/// The output that pays `target_btc_address`; see [`RecipientOutput::for_address`].
+fn withdraw_recipient_output(
+    chain: ChainKind,
+    target_btc_address: &str,
+    enable_orchard: bool,
+    network: Network,
+) -> Result<RecipientOutput> {
+    RecipientOutput::for_address(chain, target_btc_address, enable_orchard, network)
+        .map_err(|err| BridgeSdkError::InvalidArgument(format!("Invalid address: {err}")))
 }
 
 fn validate_zcash_memo_usage(
@@ -5081,5 +5096,82 @@ mod tests {
     fn rejects_memo_for_transparent_zcash() {
         let err = validate_zcash_memo_usage(ChainKind::Zcash, false, Some("memo")).unwrap_err();
         assert!(format!("{err:?}").contains("memo requires a shielded Zcash recipient"));
+    }
+
+    /// Testnet `tutest` address with one Bonsai receiver (commitment `0x5a` x 32).
+    const BONSAI_ONLY_TESTNET: &str = "tutest1tl5hjynp4f4xnuu46qrg6mk5vd8n9aq2ghusycfzasxpp3eztuqllnanlm8nqquga6ezyd0j7vly0d0cjchsr4qy";
+
+    fn orchard_and_bonsai_testnet() -> String {
+        use zcash_address::unified::{
+            Address, Encoding, PqP2shReceiver, PqScheme, Receiver, Revision, Uitem,
+        };
+        use zcash_address::{ToAddress, ZcashAddress};
+        let items = vec![
+            Uitem::Data(Receiver::Orchard([0x22; 43])),
+            Uitem::Data(Receiver::PqP2sh(PqP2shReceiver::from_parts(
+                PqScheme::BONSAI,
+                [0x33; 32],
+            ))),
+        ];
+        let ua = Address::try_from_items(Revision::R2, items).unwrap();
+        ZcashAddress::from_unified(zcash_protocol::consensus::NetworkType::Test, ua).encode()
+    }
+
+    fn connector_with_orchard(enable_orchard: Option<bool>) -> OmniConnector {
+        OmniConnector {
+            enable_orchard,
+            ..OmniConnector::default()
+        }
+    }
+
+    #[test]
+    fn bonsai_only_address_is_paid_by_a_pq_output() {
+        for enable_orchard in [None, Some(false), Some(true)] {
+            let connector = connector_with_orchard(enable_orchard);
+            let orchard = connector
+                .get_orchard_mode(BONSAI_ONLY_TESTNET, ChainKind::Zcash)
+                .unwrap();
+            assert!(!orchard, "enable_orchard = {enable_orchard:?}");
+            assert_eq!(
+                withdraw_recipient_output(
+                    ChainKind::Zcash,
+                    BONSAI_ONLY_TESTNET,
+                    orchard,
+                    Network::Testnet
+                )
+                .unwrap(),
+                RecipientOutput::ZcashPq
+            );
+        }
+    }
+
+    /// An Orchard+Bonsai address follows `enable_orchard`, like an
+    /// Orchard+P2PKH one: Orchard when it is set, the PQ output otherwise.
+    #[test]
+    fn orchard_and_bonsai_address_follows_enable_orchard() {
+        let address = orchard_and_bonsai_testnet();
+        for (enable_orchard, expected) in [
+            (None, RecipientOutput::ZcashPq),
+            (Some(false), RecipientOutput::ZcashPq),
+            (Some(true), RecipientOutput::Orchard),
+        ] {
+            let orchard = connector_with_orchard(enable_orchard)
+                .get_orchard_mode(&address, ChainKind::Zcash)
+                .unwrap();
+            assert_eq!(
+                withdraw_recipient_output(ChainKind::Zcash, &address, orchard, Network::Testnet)
+                    .unwrap(),
+                expected,
+                "enable_orchard = {enable_orchard:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_memo_for_bonsai_recipient() {
+        let orchard = connector_with_orchard(Some(true))
+            .get_orchard_mode(BONSAI_ONLY_TESTNET, ChainKind::Zcash)
+            .unwrap();
+        assert!(validate_zcash_memo_usage(ChainKind::Zcash, orchard, Some("memo")).is_err());
     }
 }

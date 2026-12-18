@@ -4,9 +4,36 @@ use bitcoin::{base58, bech32, PubkeyHash, ScriptHash, WitnessProgram, WitnessVer
 use omni_types::ChainKind;
 use std::fmt;
 use zcash_address;
-use zcash_address::unified::{Container, Receiver};
+use zcash_address::unified::{Container, PqP2shReceiver, PqScheme, Receiver};
 use zcash_address::{ConversionError, ToAddress, ZcashAddress};
 use zcash_protocol::consensus::NetworkType;
+
+/// Prefix of the output "script" that names a post-quantum (Bonsai, ZIP 273)
+/// recipient in a withdrawal: the ZIP 316 typed encoding of a Unified
+/// Address's PQ P2SH receiver, i.e. typecode `0x04`, length 33, then the scheme
+/// byte and the 32-byte commitment. It is never a valid legacy output script;
+/// the Zcash connector turns it into a v7 PQ output.
+pub const PQ_OUTPUT_SCRIPT_PREFIX: [u8; 2] = [0x04, 0x21];
+
+/// Length of a PQ output script: the prefix, the scheme byte and the commitment.
+pub const PQ_OUTPUT_SCRIPT_LEN: usize = 35;
+
+/// Returns the PQ output script (see [`PQ_OUTPUT_SCRIPT_PREFIX`]) that pays
+/// `receiver`. The Zcash connector only builds Bonsai outputs, so any other
+/// scheme is an error.
+pub fn pq_output_script(receiver: &PqP2shReceiver) -> Result<bitcoin::ScriptBuf, String> {
+    if receiver.scheme() != PqScheme::BONSAI {
+        return Err(format!(
+            "Unsupported post-quantum scheme {}: only Bonsai ({}) receivers are supported",
+            receiver.scheme().to_u8(),
+            PqScheme::BONSAI.to_u8()
+        ));
+    }
+    let mut script = Vec::with_capacity(PQ_OUTPUT_SCRIPT_LEN);
+    script.extend_from_slice(&PQ_OUTPUT_SCRIPT_PREFIX);
+    script.extend_from_slice(&receiver.to_bytes());
+    Ok(bitcoin::ScriptBuf::from_bytes(script))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Network {
@@ -207,7 +234,12 @@ impl UTXOAddress {
         Err("Unknown address format or unsupported chain".to_string())
     }
 
-    /// Return the scriptPubKey corresponding to this address
+    /// Return the scriptPubKey corresponding to this address.
+    ///
+    /// For a Unified Address with a post-quantum (Bonsai) receiver this is the
+    /// PQ output script (see [`PQ_OUTPUT_SCRIPT_PREFIX`]). ZIP 316 forbids a PQ
+    /// receiver next to a P2PKH or P2SH receiver, so an address has at most one
+    /// of them.
     pub fn script_pubkey(&self) -> Result<bitcoin::ScriptBuf, String> {
         match self {
             UTXOAddress::P2pkh { hash, .. } | UTXOAddress::Tex { hash, .. } => {
@@ -233,6 +265,7 @@ impl UTXOAddress {
                                     .map_err(|e| format!("Failed to create script hash: {e}"))?,
                             ));
                         }
+                        Receiver::PqP2sh(receiver) => return pq_output_script(&receiver),
                         _ => {}
                     }
                 }
@@ -485,6 +518,88 @@ mod tests {
             .unwrap();
 
         assert_eq!(tex_script, t1_script);
+    }
+
+    /// Testnet Revision 2 (`tutest`) address with one Bonsai receiver whose
+    /// commitment is `0x5a` repeated 32 times.
+    const BONSAI_ONLY_TESTNET: &str = "tutest1tl5hjynp4f4xnuu46qrg6mk5vd8n9aq2ghusycfzasxpp3eztuqllnanlm8nqquga6ezyd0j7vly0d0cjchsr4qy";
+
+    fn encode_r2_address(network: NetworkType, receivers: Vec<Receiver>) -> String {
+        use zcash_address::unified::{Encoding, Revision, Uitem};
+        let items = receivers.into_iter().map(Uitem::Data).collect();
+        let ua = zcash_address::unified::Address::try_from_items(Revision::R2, items)
+            .expect("valid Revision 2 address");
+        ZcashAddress::from_unified(network, ua).encode()
+    }
+
+    fn bonsai_receiver(commitment: [u8; 32]) -> Receiver {
+        Receiver::PqP2sh(PqP2shReceiver::from_parts(PqScheme::BONSAI, commitment))
+    }
+
+    #[test]
+    fn bonsai_only_address_gives_pq_output_script() {
+        let parsed = UTXOAddress::parse(BONSAI_ONLY_TESTNET, ChainKind::Zcash, Network::Testnet)
+            .expect("Bonsai address must parse");
+
+        let script = parsed.script_pubkey().unwrap();
+        let mut expected = vec![0x04, 0x21, 0x01];
+        expected.extend_from_slice(&[0x5a; 32]);
+        assert_eq!(script.as_bytes(), expected.as_slice());
+        assert_eq!(parsed.to_string(), BONSAI_ONLY_TESTNET);
+    }
+
+    #[test]
+    fn bonsai_only_test_vector_matches_encoder() {
+        assert_eq!(
+            encode_r2_address(NetworkType::Test, vec![bonsai_receiver([0x5a; 32])]),
+            BONSAI_ONLY_TESTNET
+        );
+    }
+
+    #[test]
+    fn bonsai_only_mainnet_address_uses_tu_prefix() {
+        let address = encode_r2_address(NetworkType::Main, vec![bonsai_receiver([0x11; 32])]);
+        assert!(address.starts_with("tu1"), "{address}");
+
+        let parsed = UTXOAddress::parse(&address, ChainKind::Zcash, Network::Mainnet).unwrap();
+        let mut expected = vec![0x04, 0x21, 0x01];
+        expected.extend_from_slice(&[0x11; 32]);
+        assert_eq!(
+            parsed.script_pubkey().unwrap().as_bytes(),
+            expected.as_slice()
+        );
+        assert!(UTXOAddress::parse(&address, ChainKind::Zcash, Network::Testnet).is_err());
+    }
+
+    #[test]
+    fn orchard_and_bonsai_address_gives_pq_output_script() {
+        let address = encode_r2_address(
+            NetworkType::Test,
+            vec![Receiver::Orchard([0x22; 43]), bonsai_receiver([0x33; 32])],
+        );
+
+        let parsed = UTXOAddress::parse(&address, ChainKind::Zcash, Network::Testnet).unwrap();
+        let mut expected = vec![0x04, 0x21, 0x01];
+        expected.extend_from_slice(&[0x33; 32]);
+        assert_eq!(
+            parsed.script_pubkey().unwrap().as_bytes(),
+            expected.as_slice()
+        );
+    }
+
+    #[test]
+    fn non_bonsai_pq_scheme_is_rejected() {
+        let address = encode_r2_address(
+            NetworkType::Test,
+            vec![Receiver::PqP2sh(PqP2shReceiver::from_parts(
+                PqScheme::from_u8(0x02),
+                [0x5a; 32],
+            ))],
+        );
+
+        let parsed = UTXOAddress::parse(&address, ChainKind::Zcash, Network::Testnet).unwrap();
+        let err = parsed.script_pubkey().unwrap_err();
+        assert!(err.contains("Unsupported post-quantum scheme 2"), "{err}");
     }
 
     #[test]

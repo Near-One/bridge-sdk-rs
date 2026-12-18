@@ -15,8 +15,8 @@
 //! 1. Sort the pool ascending by balance.
 //! 2. Compute `K_max = min(max_withdrawal_input_number, pool.len())`.
 //! 3. For each `K` from `K_max` down to `1`:
-//!      - Skip `K` if the best-case fee (`get_gas_fee(K, 1, …)`, absorption /
-//!        orchard with one output) already exceeds `max_gas_fee` — no
+//!      - Skip `K` if the best-case fee (absorption, or one change output
+//!        when an RBF reserve is set) already exceeds `max_gas_fee` — no
 //!        selection at this `K` can fit the budget.
 //!      - For each `filler_start` in `0..=pool.len() - K`:
 //!         - Take `K-1` consecutive UTXOs starting at `filler_start` as
@@ -46,7 +46,7 @@
 //! budget allows — each tx folds many small UTXOs into one change — the pool
 //! consolidates as a side-effect of normal withdrawals.
 
-use crate::{get_gas_fee, UtxoSelection, WithdrawSelectionParams, UTXO};
+use crate::{get_withdraw_gas_fee, RecipientOutput, UtxoSelection, WithdrawSelectionParams, UTXO};
 use omni_types::ChainKind;
 use std::collections::HashMap;
 
@@ -72,7 +72,8 @@ pub fn choose_utxos_anchor_fill(
     chain: ChainKind,
     fee_rate: u64,
     max_gas_fee: u64,
-    orchard: bool,
+    // The output that pays the recipient; it decides how the outputs are priced.
+    recipient: RecipientOutput,
     // Extra room (sat) to leave in the change output above `min_change_amount`,
     // so a later RBF can bump the fee by up to `change_reserve` without driving
     // the change below the contract's minimum. Pass `0` if RBF headroom isn't
@@ -134,14 +135,13 @@ pub fn choose_utxos_anchor_fill(
         ));
     }
 
-    // Minimum reachable output count for the per-K filter below.
-    //   - orchard: always 1 (the shielded recipient is in the orchard bundle,
-    //     not counted as a transparent output in the fee formula).
-    //   - non-orchard with reserve_active: 2 (absorption is disabled because
-    //     there'd be no change for an RBF bump to shrink → at least 1 change).
-    //   - non-orchard without reserve: 1 (absorption case is reachable).
+    // Minimum reachable change count for the per-K filter below.
+    //   - with reserve_active: 1 (absorption is disabled because there'd be
+    //     no change for an RBF bump to shrink).
+    //   - without reserve: 0 (absorption case is reachable).
+    // An Orchard recipient's fee does not depend on the change count.
     let reserve_active = min_change_required > params.min_change_amount;
-    let best_case_num_output: u64 = if orchard || !reserve_active { 1 } else { 2 };
+    let best_case_num_change: u64 = u64::from(reserve_active);
 
     // For each K, find a candidate and gate it on the gas budget using the
     // actual output count. HIGH-zone (`input_num > change_num`) is enforced
@@ -152,7 +152,8 @@ pub fn choose_utxos_anchor_fill(
     for k in (1..=k_max).rev() {
         // Skip K when even the best-case fee (cheapest reachable num_output at
         // this K) exceeds the budget — no candidate at this K can fit.
-        let best_case_fee = get_gas_fee(chain, k as u64, best_case_num_output, fee_rate, orchard);
+        let best_case_fee =
+            get_withdraw_gas_fee(chain, k as u64, best_case_num_change, fee_rate, recipient);
         if best_case_fee > max_gas_fee {
             last_err = Some(format!(
                 "best-case fee {best_case_fee} > max_gas_fee {max_gas_fee} at K={k}"
@@ -171,20 +172,17 @@ pub fn choose_utxos_anchor_fill(
             continue;
         };
 
-        let actual_num_output = if orchard {
-            1
-        } else {
-            1 + selection.change_amounts.len() as u64
-        };
+        let actual_num_change = selection.change_amounts.len() as u64;
         debug_assert!(
-            actual_num_output <= 2,
-            "anchor_fill produced {actual_num_output} outputs; expected ≤ 2"
+            actual_num_change <= 1,
+            "anchor_fill produced {actual_num_change} change outputs; expected ≤ 1"
         );
-        let actual_fee = get_gas_fee(chain, k as u64, actual_num_output, fee_rate, orchard);
+        let actual_fee =
+            get_withdraw_gas_fee(chain, k as u64, actual_num_change, fee_rate, recipient);
         if actual_fee > max_gas_fee {
             last_err = Some(format!(
                 "actual fee {actual_fee} > max_gas_fee {max_gas_fee} at K={k} \
-                 with {actual_num_output} outputs"
+                 with {actual_num_change} change outputs"
             ));
             continue;
         }
@@ -396,6 +394,9 @@ fn find_balance_eq(slice: &[(String, UTXO)], target: u128) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// A P2WPKH recipient output (31 bytes), the size the fee tests assume.
+    const P2WPKH_RECIPIENT: RecipientOutput = RecipientOutput::Transparent { output_size: 31 };
+
     fn mk_utxo(idx: usize, balance: u64) -> (String, UTXO) {
         (
             format!("{idx:064x}@0"),
@@ -540,7 +541,7 @@ mod tests {
                 chain,
                 fee_rate,
                 budget,
-                false,
+                P2WPKH_RECIPIENT,
                 0,
             ) {
                 Ok(sel) => {
@@ -577,7 +578,7 @@ mod tests {
             chain,
             fee_rate,
             200_000,
-            false,
+            P2WPKH_RECIPIENT,
             0,
         )
         .expect("large-budget selection");
@@ -590,7 +591,7 @@ mod tests {
             chain,
             fee_rate,
             3_000,
-            false,
+            P2WPKH_RECIPIENT,
             0,
         )
         .expect("small-budget selection");
@@ -638,7 +639,7 @@ mod tests {
             chain,
             fee_rate,
             max_gas_fee,
-            false,
+            P2WPKH_RECIPIENT,
             0,
         )
         .expect("budget=1600 is feasible — real selection has 2 outputs, not the worst-case 6");
@@ -657,6 +658,68 @@ mod tests {
         assert_invariants(&sel, gross_amount, &params);
     }
 
+    /// A Bonsai output costs one more ZIP 317 action than a P2PKH output, so a
+    /// budget that fits a transparent withdrawal with change can be too small
+    /// for a Bonsai one.
+    #[test]
+    fn anchor_fill_prices_bonsai_recipient_output() {
+        let chain = ChainKind::Zcash;
+        let params = default_params();
+        let gross_amount = 1_500_000;
+        // A non-zero reserve disables absorption, so every selection has change.
+        let change_reserve = 1;
+
+        let transparent = choose_utxos_anchor_fill(
+            gross_amount,
+            pool_100_tiered(),
+            100,
+            &params,
+            chain,
+            0,
+            10_000,
+            RecipientOutput::Transparent { output_size: 34 },
+            change_reserve,
+        )
+        .expect("two inputs and one change fit 10_000 for a transparent recipient");
+        assert_eq!(transparent.change_amounts.len(), 1);
+
+        let err = choose_utxos_anchor_fill(
+            gross_amount,
+            pool_100_tiered(),
+            100,
+            &params,
+            chain,
+            0,
+            10_000,
+            RecipientOutput::ZcashPq,
+            change_reserve,
+        )
+        .unwrap_err();
+        assert!(err.contains("best-case fee 15000"), "{err}");
+
+        let pq = choose_utxos_anchor_fill(
+            gross_amount,
+            pool_100_tiered(),
+            100,
+            &params,
+            chain,
+            0,
+            15_000,
+            RecipientOutput::ZcashPq,
+            change_reserve,
+        )
+        .expect("a Bonsai withdrawal with change fits 15_000");
+        assert_invariants(&pq, gross_amount, &params);
+        let fee = crate::get_withdraw_gas_fee(
+            chain,
+            pq.selected.len() as u64,
+            pq.change_amounts.len() as u64,
+            0,
+            RecipientOutput::ZcashPq,
+        );
+        assert!(fee <= 15_000, "fee {fee} above the budget");
+    }
+
     #[test]
     fn anchor_fill_errors_when_budget_too_small() {
         let chain = ChainKind::Btc;
@@ -666,7 +729,15 @@ mod tests {
         let pool_size = pool.len() as u32;
 
         let res = choose_utxos_anchor_fill(
-            1_500_000, pool, pool_size, &params, chain, fee_rate, 100, false, 0,
+            1_500_000,
+            pool,
+            pool_size,
+            &params,
+            chain,
+            fee_rate,
+            100,
+            P2WPKH_RECIPIENT,
+            0,
         );
         assert!(res.is_err(), "expected Err for tiny budget, got {res:?}");
     }
@@ -701,7 +772,15 @@ mod tests {
         let pool_size = pool.len() as u32;
 
         let res = choose_utxos_anchor_fill(
-            1_400_000, pool, pool_size, &params, chain, fee_rate, 200_000, false, 0,
+            1_400_000,
+            pool,
+            pool_size,
+            &params,
+            chain,
+            fee_rate,
+            200_000,
+            P2WPKH_RECIPIENT,
+            0,
         );
         assert!(
             res.is_err(),
@@ -735,7 +814,7 @@ mod tests {
                 chain,
                 fee_rate,
                 budget,
-                false,
+                P2WPKH_RECIPIENT,
                 0,
             ) {
                 assert!(
@@ -771,7 +850,7 @@ mod tests {
             chain,
             fee_rate,
             max_gas_fee,
-            false,
+            P2WPKH_RECIPIENT,
             change_reserve,
         )
         .expect("selection with RBF reserve should succeed");
@@ -818,7 +897,15 @@ mod tests {
         let pool_size = pool.len() as u32;
 
         let res = choose_utxos_anchor_fill(
-            1_500_000, pool, pool_size, &params, chain, fee_rate, 200_000, false, 20_000_000,
+            1_500_000,
+            pool,
+            pool_size,
+            &params,
+            chain,
+            fee_rate,
+            200_000,
+            P2WPKH_RECIPIENT,
+            20_000_000,
         );
         assert!(res.is_err(), "unsatisfiable reserve must Err, got {res:?}");
     }

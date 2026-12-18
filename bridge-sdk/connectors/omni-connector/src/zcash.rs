@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use utxo_utils::address::Network;
 use utxo_utils::InputPoint;
 use zcash_primitives::transaction::components::orchard::bundle_version_for_branch;
+use zcash_primitives::transaction::components::transparent::write_txout;
 use zcash_primitives::transaction::fees::{fixed, zip317};
 use zcash_primitives::transaction::sighash::{PrecomputedSighashData, SignableInput};
 use zcash_primitives::transaction::{EffectsOnly, TransactionData, TxVersion};
@@ -127,7 +128,8 @@ fn to_block_height(height: u64) -> BlockHeight {
 
 enum OrchardFee {
     /// Whatever the transparent change leaves unspent (the contract's gas
-    /// fee), which must cover at least the standard ZIP 317 fee.
+    /// fee), which must cover at least the connector's ZIP 317 fee
+    /// ([`utxo_utils::zcash_gas_fee`]).
     Zip317,
     /// Exact fee in zatoshis, with no transparent change (refunds).
     Fixed(u64),
@@ -196,7 +198,7 @@ impl OmniConnector {
                 ironwood_anchor: Some(orchard::Anchor::empty_tree()),
                 // Unpadded: the withdrawal shape is public anyway (transparent
                 // inputs, public value balance), and a single-action bundle is
-                // what `utxo_utils::get_gas_fee` prices in (+1 ZIP-317 action).
+                // what `utxo_utils::get_withdraw_gas_fee` prices in (+1 ZIP 317 action).
                 orchard_padding: zcash_primitives::transaction::builder::BundlePadding::UNPADDED,
                 ironwood_padding: zcash_primitives::transaction::builder::BundlePadding::UNPADDED,
             },
@@ -605,7 +607,7 @@ fn build_shielded_bundle(
     // The builder rejects any surplus over the fee rule, so build with a
     // fixed fee equal to everything the outputs leave unspent. For a
     // standard withdrawal that is the contract's gas fee, which must cover
-    // at least the ZIP 317 conventional fee.
+    // at least the connector's ZIP 317 fee.
     let fee = match fee {
         OrchardFee::Zip317 => {
             let inputs_value = builder
@@ -628,17 +630,26 @@ fn build_shielded_bundle(
                             .to_string(),
                     )
                 })?;
-            let min_fee = builder
-                .get_fee(&zip317::FeeRule::standard())
+            // The connector's minimum, not `builder.get_fee`: the builder
+            // prices at the target height, below what the connector requires.
+            let output_size = builder
+                .transparent_outputs()
+                .iter()
+                .try_fold(0usize, |sum, output| {
+                    let mut bytes = Vec::new();
+                    write_txout(&mut bytes, output).map(|()| sum.saturating_add(bytes.len()))
+                })
                 .map_err(|err| {
                     BridgeSdkError::ZCashOrchardBundleError(format!(
-                        "Error on compute ZIP 317 fee: {err:?}"
+                        "Error on serialize transparent output: {err}"
                     ))
                 })?;
-            if implied_fee < u64::from(min_fee) {
+            let num_input = u64::try_from(builder.transparent_inputs().len()).unwrap_or(u64::MAX);
+            // Unpadded: the bundle has one action, the withdrawal output.
+            let min_fee = utxo_utils::zcash_gas_fee(num_input, output_size, 1);
+            if implied_fee < min_fee {
                 return Err(BridgeSdkError::ZCashOrchardBundleError(format!(
-                    "Fee {implied_fee} is below the ZIP 317 fee {}",
-                    u64::from(min_fee)
+                    "Fee {implied_fee} is below the connector's ZIP 317 fee {min_fee}"
                 )));
             }
             implied_fee
