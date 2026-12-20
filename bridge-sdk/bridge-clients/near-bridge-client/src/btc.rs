@@ -12,7 +12,7 @@ use near_sdk::json_types::Base64VecU8;
 use near_sdk::json_types::U128;
 use near_sdk::json_types::U64;
 use omni_types::ChainKind;
-use omni_types::{OmniAddress, TransferId};
+use omni_types::{BridgeOnTransferMsg, InitTransferMsg, OmniAddress, TransferId};
 use serde_json::{json, Value};
 use serde_with::{serde_as, DisplayFromStr};
 use std::cmp::max;
@@ -1713,22 +1713,31 @@ impl NearBridgeClient {
                 "Cannot send directly to UTXO chains".to_string(),
             ));
         }
+        // The bridge's `InitTransfer` rejects NEAR recipients, so mint to them directly.
+        if let OmniAddress::Near(account_id) = recipient_id {
+            return Ok(self.get_deposit_msg_for_near_account(account_id.clone(), refund_address));
+        }
         let omni_bridge_id = self.omni_bridge_id()?;
         Ok(DepositMsg {
             recipient_id: omni_bridge_id,
             post_actions: None,
             extra_msg: None,
             refund_address,
+            // The connector mints to the bridge with this msg, so it lands in the
+            // bridge's `ft_on_transfer` as a regular `InitTransfer` (sender = connector).
             safe_deposit: Some(SafeDepositMsg {
-                msg: json!({
-                    "UtxoFinTransfer": {
-                        "utxo_id": "will_be_replaced_by_the_bridge",
-                        "recipient": recipient_id.to_string(),
-                        "relayer_fee": fee.to_string(),
-                        "msg": "",
-                    }
-                })
-                .to_string(),
+                msg: serde_json::to_string(&BridgeOnTransferMsg::InitTransfer(InitTransferMsg {
+                    recipient: recipient_id.clone(),
+                    fee: U128(fee),
+                    native_token_fee: U128(0),
+                    msg: None,
+                    external_id: None,
+                }))
+                .map_err(|e| {
+                    BridgeSdkError::InvalidArgument(format!(
+                        "Failed to serialize InitTransfer msg: {e}"
+                    ))
+                })?,
             }),
         })
     }
@@ -2019,6 +2028,43 @@ mod tests {
         OmniAddress::Near("user.test.near".parse().unwrap())
     }
 
+    fn eth_recipient() -> OmniAddress {
+        "eth:0x7900faf08a9ee4ff2060e177335fe3e22f7f365a"
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn deposit_msg_for_near_recipient_mints_directly() {
+        let client = test_client(None);
+        let msg = client
+            .get_deposit_msg_for_omni_bridge(&near_recipient(), Some("refund".to_string()), 4242)
+            .expect("NEAR recipient should be accepted");
+
+        assert_eq!(msg.recipient_id.as_str(), "user.test.near");
+        assert!(msg.safe_deposit.is_none());
+        assert!(msg.post_actions.is_none());
+        assert_eq!(msg.refund_address.as_deref(), Some("refund"));
+    }
+
+    #[test]
+    fn deposit_msg_for_foreign_recipient_is_init_transfer_to_bridge() {
+        let client = test_client(None);
+        let msg = client
+            .get_deposit_msg_for_omni_bridge(&eth_recipient(), None, 4242)
+            .expect("foreign recipient should be accepted");
+
+        assert_eq!(msg.recipient_id.as_str(), "omni.test.near");
+        let inner: serde_json::Value =
+            serde_json::from_str(&msg.safe_deposit.expect("safe_deposit present").msg).unwrap();
+        assert_eq!(
+            inner["InitTransfer"]["recipient"],
+            "eth:0x7900faf08a9ee4ff2060e177335fe3e22f7f365a"
+        );
+        assert_eq!(inner["InitTransfer"]["fee"], "4242");
+        assert_eq!(inner["InitTransfer"]["native_token_fee"], "0");
+    }
+
     #[tokio::test]
     async fn get_btc_address_returns_address_from_indexer() {
         let server = MockServer::start().await;
@@ -2034,7 +2080,7 @@ mod tests {
 
         let client = test_client(Some(server.uri().parse().unwrap()));
         let result = client
-            .get_btc_address(ChainKind::Btc, &near_recipient(), None, 0, false)
+            .get_btc_address(ChainKind::Btc, &eth_recipient(), None, 0, false)
             .await
             .expect("get_btc_address should succeed");
 
@@ -2059,7 +2105,7 @@ mod tests {
 
         let client = test_client(Some(server.uri().parse().unwrap()));
         client
-            .get_btc_address(ChainKind::Btc, &near_recipient(), None, 0, false)
+            .get_btc_address(ChainKind::Btc, &eth_recipient(), None, 0, false)
             .await
             .expect("get_btc_address should succeed");
     }
@@ -2082,7 +2128,7 @@ mod tests {
 
         let client = test_client(Some(server.uri().parse().unwrap()));
         client
-            .get_btc_address(ChainKind::Zcash, &near_recipient(), None, 0, false)
+            .get_btc_address(ChainKind::Zcash, &eth_recipient(), None, 0, false)
             .await
             .expect("get_btc_address should succeed");
     }
@@ -2104,7 +2150,7 @@ mod tests {
 
         let client = test_client(Some(server.uri().parse().unwrap()));
         client
-            .get_btc_address(ChainKind::Btc, &near_recipient(), None, 4242, false)
+            .get_btc_address(ChainKind::Btc, &eth_recipient(), None, 4242, false)
             .await
             .expect("get_btc_address should succeed");
 
@@ -2118,7 +2164,9 @@ mod tests {
             .and_then(|v| v.as_str())
             .expect("safe_deposit.msg present");
         let inner: serde_json::Value = serde_json::from_str(safe_deposit_msg).expect("inner json");
-        assert_eq!(inner["UtxoFinTransfer"]["relayer_fee"], "4242");
+        assert_eq!(inner["InitTransfer"]["fee"], "4242");
+        assert_eq!(inner["InitTransfer"]["native_token_fee"], "0");
+        assert!(inner.get("UtxoFinTransfer").is_none());
     }
 
     #[tokio::test]
@@ -2141,7 +2189,7 @@ mod tests {
     async fn get_btc_address_missing_api_url_returns_config_error() {
         let client = test_client(None);
         let err = client
-            .get_btc_address(ChainKind::Btc, &near_recipient(), None, 0, false)
+            .get_btc_address(ChainKind::Btc, &eth_recipient(), None, 0, false)
             .await
             .expect_err("missing api url should fail");
 
@@ -2162,7 +2210,7 @@ mod tests {
 
         let client = test_client(Some(server.uri().parse().unwrap()));
         let err = client
-            .get_btc_address(ChainKind::Btc, &near_recipient(), None, 0, false)
+            .get_btc_address(ChainKind::Btc, &eth_recipient(), None, 0, false)
             .await
             .expect_err("500 status should fail");
 
