@@ -12,7 +12,7 @@ use near_sdk::json_types::Base64VecU8;
 use near_sdk::json_types::U128;
 use near_sdk::json_types::U64;
 use omni_types::ChainKind;
-use omni_types::{OmniAddress, TransferId};
+use omni_types::{BridgeOnTransferMsg, InitTransferMsg, OmniAddress, TransferId};
 use serde_json::{json, Value};
 use serde_with::{serde_as, DisplayFromStr};
 use std::cmp::max;
@@ -1719,16 +1719,21 @@ impl NearBridgeClient {
             post_actions: None,
             extra_msg: None,
             refund_address,
+            // The connector mints to the bridge with this msg, so it lands in the
+            // bridge's `ft_on_transfer` as a regular `InitTransfer` (sender = connector).
             safe_deposit: Some(SafeDepositMsg {
-                msg: json!({
-                    "UtxoFinTransfer": {
-                        "utxo_id": "will_be_replaced_by_the_bridge",
-                        "recipient": recipient_id.to_string(),
-                        "relayer_fee": fee.to_string(),
-                        "msg": "",
-                    }
-                })
-                .to_string(),
+                msg: serde_json::to_string(&BridgeOnTransferMsg::InitTransfer(InitTransferMsg {
+                    recipient: recipient_id.clone(),
+                    fee: U128(fee),
+                    native_token_fee: U128(0),
+                    msg: None,
+                    external_id: None,
+                }))
+                .map_err(|e| {
+                    BridgeSdkError::InvalidArgument(format!(
+                        "Failed to serialize InitTransfer msg: {e}"
+                    ))
+                })?,
             }),
         })
     }
@@ -2118,7 +2123,9 @@ mod tests {
             .and_then(|v| v.as_str())
             .expect("safe_deposit.msg present");
         let inner: serde_json::Value = serde_json::from_str(safe_deposit_msg).expect("inner json");
-        assert_eq!(inner["UtxoFinTransfer"]["relayer_fee"], "4242");
+        assert_eq!(inner["InitTransfer"]["fee"], "4242");
+        assert_eq!(inner["InitTransfer"]["native_token_fee"], "0");
+        assert!(inner.get("UtxoFinTransfer").is_none());
     }
 
     #[tokio::test]
