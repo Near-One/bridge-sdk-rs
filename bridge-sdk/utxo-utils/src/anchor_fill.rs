@@ -28,8 +28,8 @@
 //!               `change ∈ [min_change_amount, max_change_number * max_change_amount)`.
 //!      - Compute the actual fee using the *real* output count produced by
 //!        the candidate; reject if it exceeds `max_gas_fee`.
-//!      - Return the first candidate that passes the fee check and
-//!        `enforce_passive_management`.
+//!      - Return the first candidate that passes the fee check and the
+//!        passive management rules.
 //!
 //! Picking `filler_start = 0` consumes the `K-1` smallest UTXOs — maximum
 //! consolidation. With the `< min_input` constraint relaxed the change
@@ -437,6 +437,7 @@ mod tests {
             max_withdrawal_input_number: 23,
             max_change_number: 10,
             passive_management_lower_limit: 0,
+            contract_passive_management_lower_limit: 0,
             passive_management_upper_limit: 6000,
             active_management_upper_limit: 4000,
         }
@@ -757,6 +758,7 @@ mod tests {
             max_withdrawal_input_number: 50,
             max_change_number: 5,
             passive_management_lower_limit: 10,
+            contract_passive_management_lower_limit: 10,
             passive_management_upper_limit: 200,
             active_management_upper_limit: 150,
         };
@@ -890,6 +892,7 @@ mod tests {
             max_withdrawal_input_number: 50,
             max_change_number: 5,
             passive_management_lower_limit: 10,
+            contract_passive_management_lower_limit: 10,
             passive_management_upper_limit: 200,
             active_management_upper_limit: 150,
         };

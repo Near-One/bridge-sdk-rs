@@ -185,7 +185,7 @@ struct CliConfig {
     btc_utxo_algorithm_switch_threshold: Option<u32>,
     #[arg(
         long,
-        help = "BTC pool size below which a withdrawal must split its change into more outputs than it consumes inputs, growing the pool (default: the contract's passive_management_lower_limit)"
+        help = "BTC pool size below which a withdrawal splits its change into more outputs than it consumes inputs, growing the pool; skipped if no such split exists and the contract does not require it (default: the contract's passive_management_lower_limit)"
     )]
     btc_utxo_split_below: Option<u32>,
     #[arg(
@@ -201,7 +201,7 @@ struct CliConfig {
     zcash_utxo_algorithm_switch_threshold: Option<u32>,
     #[arg(
         long,
-        help = "Zcash pool size below which a withdrawal must split its change into more outputs than it consumes inputs, growing the pool (default: the contract's passive_management_lower_limit)"
+        help = "Zcash pool size below which a withdrawal splits its change into more outputs than it consumes inputs, growing the pool; skipped if no such split exists and the contract does not require it (default: the contract's passive_management_lower_limit)"
     )]
     zcash_utxo_split_below: Option<u32>,
     #[arg(
