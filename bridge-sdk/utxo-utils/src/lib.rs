@@ -267,13 +267,15 @@ pub fn choose_utxos(
     Ok((selected, utxos_balance))
 }
 
-/// Greedy largest-first to determine the minimum number of inputs needed
-/// to cover `target = net_amount + min_change_amount`.
+/// Greedy largest-first to determine the minimum number of inputs `n` needed to cover
+/// `target = net_amount + change_num(n) * min_change_amount`. Returns `(n, target)`.
 fn determine_optimal_n(
-    target: u128,
+    net_amount: u128,
+    min_change_amount: u128,
+    change_num: impl Fn(usize) -> usize,
     utxos: &HashMap<String, UTXO>,
     max_input_num: usize,
-) -> Result<usize, String> {
+) -> Result<(usize, u128), String> {
     let mut sorted_desc: Vec<&UTXO> = utxos.values().collect();
     sorted_desc.sort_by_key(|b| std::cmp::Reverse(b.balance));
 
@@ -282,13 +284,17 @@ fn determine_optimal_n(
     for u in sorted_desc {
         sum = sum.saturating_add(u128::from(u.balance));
         n += 1;
+        let target = min_change_amount
+            .checked_mul(change_num(n) as u128)
+            .and_then(|change| change.checked_add(net_amount))
+            .ok_or_else(|| "target overflow".to_string())?;
         if sum >= target {
             if n > max_input_num {
                 return Err(format!(
                     "Need {n} inputs to cover target, exceeds max_input_num {max_input_num}"
                 ));
             }
-            return Ok(n);
+            return Ok((n, target));
         }
     }
     Err("UTXO pool cannot cover target".to_string())
@@ -365,7 +371,12 @@ pub struct WithdrawSelectionParams {
     pub max_change_amount: u128,
     pub max_withdrawal_input_number: usize,
     pub max_change_number: usize,
+    /// Below this a withdrawal tries to split its change (LOW zone). May be a local
+    /// preference, see [`WithdrawSelectionOverrides::split_below`].
     pub passive_management_lower_limit: u32,
+    /// The limit the contract itself enforces; never overridden. At or above it the
+    /// split is optional.
+    pub contract_passive_management_lower_limit: u32,
     pub passive_management_upper_limit: u32,
     pub active_management_upper_limit: u32,
 }
@@ -376,7 +387,9 @@ pub struct WithdrawSelectionOverrides {
     /// switches from the random selector to the consolidating anchor-fill one.
     pub algorithm_switch_threshold: Option<u32>,
     /// Replaces `passive_management_lower_limit`: below this a withdrawal
-    /// splits change into more outputs than it consumes inputs.
+    /// splits change into more outputs than it consumes inputs. If no such
+    /// split exists and the contract does not require one, the withdrawal
+    /// falls back to the regular selection.
     pub split_below: Option<u32>,
     /// Replaces `passive_management_upper_limit`: above this a withdrawal
     /// consumes more inputs than it creates change outputs.
@@ -544,14 +557,41 @@ fn validate_and_repair(
     }
 }
 
-/// Enforces passive management constraints based on `pool_size`:
-/// - LOW zone (`pool_size < passive_lower`): require `input_num < change_num`.
-///   If currently `input_num >= change_num`, attempts to split single change into
-///   `input_num + 1` pieces.
-/// - HIGH zone (`pool_size > passive_upper`): require `input_num > change_num`.
-///   No automatic adjustment — returns `Err` if violated.
-/// - Healthy zone: no-op.
-pub(crate) fn enforce_passive_management(
+/// Splits the change into `inputs + 1` outputs, each in `[min_change_amount, min_input)`,
+/// dropping the smallest input while that is impossible. Never fails if `selected` covers
+/// `net_amount + (inputs + 1) * min_change_amount`: a drop keeps that true, and a single
+/// input always splits.
+fn split_low_zone_change(
+    mut selected: Vec<(String, UTXO)>,
+    net_amount: u128,
+    min_change_amount: u128,
+) -> Result<UtxoSelection, String> {
+    loop {
+        selected.sort_by_key(|(_, u)| std::cmp::Reverse(u.balance));
+        let min_input = selected.last().map_or(0, |(_, u)| u128::from(u.balance));
+        let sum: u128 = selected.iter().map(|(_, u)| u128::from(u.balance)).sum();
+        let change = sum
+            .checked_sub(net_amount)
+            .ok_or_else(|| "Selection no longer covers net_amount after dropping".to_string())?;
+
+        let max_per_piece = min_input.saturating_sub(1);
+        match split_into_n_pieces(change, min_change_amount, max_per_piece, selected.len() + 1) {
+            Ok(change_amounts) => {
+                return Ok(UtxoSelection {
+                    selected,
+                    user_payment: 0,
+                    change_amounts,
+                })
+            }
+            Err(e) if selected.len() <= 1 => return Err(e),
+            Err(_) => selected.pop(),
+        };
+    }
+}
+
+/// HIGH zone (`pool_size > passive_upper`) requires `input_num > change_num`.
+/// No automatic adjustment — returns `Err` if violated. No-op in the healthy zone.
+fn enforce_high_zone(
     selection: UtxoSelection,
     pool_size: u32,
     params: &WithdrawSelectionParams,
@@ -559,60 +599,13 @@ pub(crate) fn enforce_passive_management(
     let input_num = selection.selected.len();
     let change_num = selection.change_amounts.len();
 
-    if pool_size < params.passive_management_lower_limit {
-        // LOW zone: need input_num < change_num.
-        if change_num > input_num {
-            return Ok(selection);
-        }
-        if change_num == 0 {
-            return Err(
-                "Passive management LOW zone violation: selection produced no change output \
-                 (absorption case); cannot split nothing"
-                    .to_string(),
-            );
-        }
-        let target_change_num = input_num + 1;
-        if target_change_num > params.max_change_number {
-            return Err(format!(
-                "Passive management LOW zone needs {target_change_num} change outputs, \
-                 exceeds max_change_number {}",
-                params.max_change_number
-            ));
-        }
-        let total_change: u128 = selection.change_amounts.iter().sum();
-        let min_input: u128 = selection
-            .selected
-            .iter()
-            .map(|(_, u)| u128::from(u.balance))
-            .min()
-            .expect("non-empty");
-        // In LOW zone, `input < change` so the contract's `change < max_change_amount`
-        // check (gated on `input > change`) does NOT apply. Only need `change < min_input`.
-        let max_per_piece = min_input.saturating_sub(1);
-        let amounts = split_into_n_pieces(
-            total_change,
-            params.min_change_amount,
-            max_per_piece,
-            target_change_num,
-        )?;
-        return Ok(UtxoSelection {
-            change_amounts: amounts,
-            ..selection
-        });
-    }
-
-    if pool_size > params.passive_management_upper_limit {
-        // HIGH zone: need input_num > change_num.
-        if input_num > change_num {
-            return Ok(selection);
-        }
+    if pool_size > params.passive_management_upper_limit && input_num <= change_num {
         return Err(format!(
             "Passive management HIGH zone violation: input_num ({input_num}) <= \
              change_num ({change_num}); pool needs to be consolidated via active management first"
         ));
     }
 
-    // Healthy zone — no constraint.
     Ok(selection)
 }
 
@@ -657,6 +650,10 @@ fn split_into_n_pieces(
 /// Picks UTXOs to cover `net_amount` such that the resulting change is at least
 /// `min_change_amount` (avoiding the dust-zone where change ∈ (0, min_change_amount)).
 ///
+/// LOW zone (`pool_size < passive_management_lower_limit`) splits the change into
+/// `inputs + 1` outputs. If no selection allows that, it is an `Err` when the contract
+/// requires the split, otherwise the algorithm below applies.
+///
 /// Algorithm:
 /// 0. If `pool_size > passive_management_upper_limit` (HIGH zone), filter out UTXOs
 ///    with `balance > net_amount`. This forces multi-input or 1-input absorption,
@@ -671,8 +668,7 @@ fn split_into_n_pieces(
 ///    UTXO and re-evaluate. Terminates with absorption / padding / standard / split
 ///    change output, or `Err` if no valid configuration is reachable
 ///    (see `validate_and_repair`).
-/// 4. Passive management enforcement based on `pool_size`. In LOW zone, splits
-///    change into more pieces; in HIGH zone, fails if `input_num <= change_num`.
+/// 4. In HIGH zone, fails if `input_num <= change_num`.
 #[allow(clippy::implicit_hasher)]
 pub fn choose_utxos_random<R: rand::Rng>(
     net_amount: u128,
@@ -681,9 +677,24 @@ pub fn choose_utxos_random<R: rand::Rng>(
     params: &WithdrawSelectionParams,
     rng: &mut R,
 ) -> Result<UtxoSelection, String> {
-    let target = net_amount
-        .checked_add(params.min_change_amount)
-        .ok_or_else(|| "target overflow".to_string())?;
+    let min_change = params.min_change_amount;
+
+    if pool_size < params.passive_management_lower_limit {
+        let max_inputs = std::cmp::min(
+            params.max_withdrawal_input_number,
+            params.max_change_number.saturating_sub(1),
+        );
+        match determine_optimal_n(net_amount, min_change, |n| n + 1, &utxos, max_inputs) {
+            Ok((n, target)) => {
+                let selected = choose_random_iterative(target, n, utxos, rng)?;
+                return split_low_zone_change(selected, net_amount, min_change);
+            }
+            Err(e) if pool_size < params.contract_passive_management_lower_limit => {
+                return Err(format!("LOW zone: {e}"));
+            }
+            Err(_) => {} // The split is only a local preference.
+        }
+    }
 
     // HIGH zone: drop UTXOs that alone would push us into single-input territory.
     // We keep UTXOs with balance <= net_amount (absorption-friendly threshold).
@@ -696,7 +707,8 @@ pub fn choose_utxos_random<R: rand::Rng>(
         utxos
     };
 
-    let n = determine_optimal_n(target, &utxos, params.max_withdrawal_input_number)?;
+    let max_inputs = params.max_withdrawal_input_number;
+    let (n, target) = determine_optimal_n(net_amount, min_change, |_| 1, &utxos, max_inputs)?;
     let selected = choose_random_iterative(target, n, utxos, rng)?;
     let selection = validate_and_repair(
         selected,
@@ -705,7 +717,7 @@ pub fn choose_utxos_random<R: rand::Rng>(
         params.max_change_amount,
         params.max_change_number,
     )?;
-    enforce_passive_management(selection, pool_size, params)
+    enforce_high_zone(selection, pool_size, params)
 }
 
 /// Maximum number of `choose_utxos_random` attempts inside
@@ -714,9 +726,9 @@ pub const MAX_NO_PAYMENT_RETRIES: usize = 10;
 
 /// Wrapper around [`choose_utxos_random`] that rejects selections where the user has to
 /// pay anything beyond the gas fee (i.e. `user_payment > 0`, dust-zone padding). Retries
-/// up to [`MAX_NO_PAYMENT_RETRIES`] times with fresh random rolls; returns the first
-/// selection with `user_payment == 0`. If every attempt landed in the dust zone, returns
-/// `Err`.
+/// up to [`MAX_NO_PAYMENT_RETRIES`] times with fresh random rolls, whether an attempt
+/// failed or landed in the dust zone; returns the first selection with
+/// `user_payment == 0`, or the error of the last attempt.
 #[allow(clippy::implicit_hasher)]
 pub fn choose_utxos_random_no_payment<R: rand::Rng>(
     net_amount: u128,
@@ -725,18 +737,21 @@ pub fn choose_utxos_random_no_payment<R: rand::Rng>(
     params: &WithdrawSelectionParams,
     rng: &mut R,
 ) -> Result<UtxoSelection, String> {
-    let mut last_user_payment: u128 = 0;
+    let mut last_err = String::new();
     for _ in 0..MAX_NO_PAYMENT_RETRIES {
-        let selection = choose_utxos_random(net_amount, utxos.clone(), pool_size, params, rng)?;
-        if selection.user_payment == 0 {
-            return Ok(selection);
+        match choose_utxos_random(net_amount, utxos.clone(), pool_size, params, rng) {
+            Ok(selection) if selection.user_payment == 0 => return Ok(selection),
+            Ok(selection) => {
+                last_err = format!(
+                    "Failed to find UTXO selection without user_payment after \
+                     {MAX_NO_PAYMENT_RETRIES} attempts (last attempt required user_payment={})",
+                    selection.user_payment
+                );
+            }
+            Err(e) => last_err = e,
         }
-        last_user_payment = selection.user_payment;
     }
-    Err(format!(
-        "Failed to find UTXO selection without user_payment after {MAX_NO_PAYMENT_RETRIES} \
-         attempts (last attempt required user_payment={last_user_payment})"
-    ))
+    Err(last_err)
 }
 
 /// Which UTXO a [`ActiveManagementPlan::Split`] consumes.
@@ -1273,6 +1288,7 @@ fn zcash_address_receivers(address: &str) -> Result<ZcashAddressReceivers, Strin
 mod tests {
     use super::*;
     use bitcoin::base58;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
 
     // Transparent P2PKH (`t1...`) mainnet address from the reported bug.
     const TRANSPARENT_P2PKH_MAINNET: &str = "t1Yuiss7kdrddAkaAQjtHctsZPG3uKj4f2o";
@@ -2036,6 +2052,7 @@ mod tests {
             max_withdrawal_input_number: 23,
             max_change_number: 10,
             passive_management_lower_limit: 10,
+            contract_passive_management_lower_limit: 10,
             passive_management_upper_limit: 6000,
             active_management_upper_limit: 4000,
         }
@@ -2085,6 +2102,177 @@ mod tests {
 
         assert_eq!(params.active_management_upper_limit, 500);
         assert_eq!(params.passive_management_lower_limit, 50);
+        assert_eq!(params.contract_passive_management_lower_limit, 10);
         assert_eq!(params.passive_management_upper_limit, 800);
+    }
+
+    /// Mainnet BTC params with the relayer's `split_below = 1000`.
+    fn low_zone_params(contract_lower_limit: u32) -> WithdrawSelectionParams {
+        WithdrawSelectionParams {
+            passive_management_lower_limit: 1000,
+            contract_passive_management_lower_limit: contract_lower_limit,
+            ..contract_params()
+        }
+    }
+
+    fn pool(balances: &[u64]) -> HashMap<String, UTXO> {
+        balances
+            .iter()
+            .enumerate()
+            .map(|(i, &balance)| {
+                let utxo = UTXO {
+                    path: String::new(),
+                    tx_bytes: vec![],
+                    vout: 0,
+                    balance,
+                };
+                (format!("{i:064x}@0"), utxo)
+            })
+            .collect()
+    }
+
+    fn select(
+        net_amount: u128,
+        balances: &[u64],
+        params: &WithdrawSelectionParams,
+        seed: u64,
+    ) -> Result<UtxoSelection, String> {
+        choose_utxos_random_no_payment(
+            net_amount,
+            pool(balances),
+            balances.len() as u32,
+            params,
+            &mut StdRng::seed_from_u64(seed),
+        )
+    }
+
+    /// The checks of `check_withdraw_psbt_valid` in the satoshi-bridge contract.
+    fn assert_contract_accepts(
+        selection: &UtxoSelection,
+        net_amount: u128,
+        pool_size: u32,
+        params: &WithdrawSelectionParams,
+    ) {
+        let inputs: Vec<u128> = selection
+            .selected
+            .iter()
+            .map(|(_, u)| u128::from(u.balance))
+            .collect();
+        let changes = &selection.change_amounts;
+        let min_input = *inputs.iter().min().expect("at least one input");
+
+        assert_eq!(selection.user_payment, 0);
+        assert_eq!(
+            inputs.iter().sum::<u128>() - changes.iter().sum::<u128>(),
+            net_amount
+        );
+        assert!(inputs.len() <= params.max_withdrawal_input_number);
+        assert!(changes.len() <= params.max_change_number);
+        for &change in changes {
+            assert!(change >= params.min_change_amount, "{selection:?}");
+            assert!(change < min_input, "{selection:?}");
+            if inputs.len() > changes.len() {
+                assert!(change < params.max_change_amount, "{selection:?}");
+            }
+        }
+        if pool_size < params.contract_passive_management_lower_limit {
+            assert!(inputs.len() < changes.len(), "{selection:?}");
+        } else if pool_size > params.passive_management_upper_limit {
+            assert!(inputs.len() > changes.len(), "{selection:?}");
+        }
+    }
+
+    #[test]
+    fn low_zone_keeps_the_second_input_when_its_change_can_be_split() {
+        for seed in 0..100 {
+            let selection =
+                select(999_900, &[1_000_000, 900_000], &low_zone_params(0), seed).unwrap();
+            assert_eq!(selection.selected.len(), 2);
+            assert_eq!(selection.change_amounts, vec![300_034, 300_033, 300_033]);
+        }
+    }
+
+    #[test]
+    fn low_zone_falls_back_only_when_the_contract_allows_it() {
+        let selection = select(999_000, &[1_000_000], &low_zone_params(0), 0).unwrap();
+        assert_eq!(selection.selected.len(), 1);
+        assert_eq!(selection.change_amounts, vec![1000]);
+
+        // The contract's limit is exclusive: a pool of exactly that size may fall back.
+        assert!(select(999_000, &[1_000_000], &low_zone_params(1), 0).is_ok());
+
+        let err = select(999_000, &[1_000_000], &low_zone_params(1000), 0).unwrap_err();
+        assert!(err.contains("LOW zone"), "{err}");
+    }
+
+    #[test]
+    fn low_zone_never_picks_an_input_too_small_to_split() {
+        let mut balances = vec![5_000_000; 9];
+        balances.push(1_000_000);
+
+        for contract_lower_limit in [0, 1000] {
+            let params = low_zone_params(contract_lower_limit);
+            for seed in 0..1000 {
+                let selection = select(999_000, &balances, &params, seed).unwrap();
+                assert_contract_accepts(&selection, 999_000, 10, &params);
+                assert_eq!(selection.change_amounts, vec![2_000_500, 2_000_500]);
+            }
+        }
+    }
+
+    #[test]
+    fn no_payment_retries_after_a_failed_attempt() {
+        // 6000 + 6000 leaves 2000 of change, which one output under 1000 cannot hold;
+        // 6000 + 4600 leaves 600, which it can.
+        let mut balances = vec![4_600; 10];
+        balances.extend([6_000, 6_000]);
+        let params = WithdrawSelectionParams {
+            max_change_amount: 1_000,
+            max_change_number: 1,
+            passive_management_lower_limit: 0,
+            contract_passive_management_lower_limit: 0,
+            ..contract_params()
+        };
+
+        let mut failed_first_attempts = 0;
+        for seed in 0..200 {
+            let first_attempt = choose_utxos_random(
+                10_000,
+                pool(&balances),
+                12,
+                &params,
+                &mut StdRng::seed_from_u64(seed),
+            );
+            failed_first_attempts += u32::from(first_attempt.is_err());
+
+            let selection = select(10_000, &balances, &params, seed).unwrap();
+            assert_eq!(selection.change_amounts, vec![600]);
+        }
+        assert!(failed_first_attempts > 0);
+    }
+
+    #[test]
+    fn random_pools_satisfy_the_contract() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for contract_lower_limit in [0, 1000] {
+            let params = low_zone_params(contract_lower_limit);
+            let mut selected = 0;
+            for seed in 0..5_000 {
+                let pool_size = rng.gen_range(1..=20);
+                let balances: Vec<u64> = (0..pool_size)
+                    .map(|_| {
+                        let max = 10u64.pow(rng.gen_range(3..=7));
+                        rng.gen_range(1..=max)
+                    })
+                    .collect();
+                let net_amount = u128::from(rng.gen_range(1..=balances.iter().sum::<u64>()));
+
+                if let Ok(selection) = select(net_amount, &balances, &params, seed) {
+                    assert_contract_accepts(&selection, net_amount, pool_size, &params);
+                    selected += 1;
+                }
+            }
+            assert!(selected > 2_500, "only {selected} selections succeeded");
+        }
     }
 }
