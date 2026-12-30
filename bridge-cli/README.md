@@ -276,6 +276,12 @@ bridge-cli testnet near-sign-btc-transaction \
     --chain btc \
     --near-tx-hash 88f.....RM
 
+# If the bitcoin transaction has several inputs, sign all unsigned ones in batches of
+# up to 31 (needs connector version 0.9.11 or newer). Run it again if some signatures failed
+bridge-cli testnet near-sign-btc-transaction-batch \
+    --chain btc \
+    --near-tx-hash 88f.....RM
+
 # 4. Send the signed transaction on bitcoin
 bridge-cli testnet btc-fin-transfer \
     --chain btc \

@@ -19,7 +19,7 @@ use near_bridge_client::{
 use near_primitives::{hash::CryptoHash, types::AccountId};
 use omni_connector::{
     BindTokenArgs, BtcDepositArgs, DeployTokenArgs, FinTransferArgs, InitTransferArgs,
-    OmniConnector, OmniConnectorBuilder,
+    OmniConnector, OmniConnectorBuilder, MAX_SIGN_BATCH_INPUTS,
 };
 use omni_types::{ChainKind, Fee, OmniAddress, TransferId};
 use solana_bridge_client::{SolanaBridgeClientBuilder, SvmSigner};
@@ -746,6 +746,23 @@ pub enum OmniConnectorSubCommand {
         #[command(flatten)]
         config_cli: CliConfig,
     },
+    #[clap(about = "Sign all unsigned inputs of a BTC transaction on Near in batches")]
+    NearSignBTCTransactionBatch {
+        #[clap(short, long, help = "UTXO Chain (Bitcoin/Zcash)")]
+        chain: UTXOChainArg,
+        #[clap(short, long, help = "Pending BTC transaction ID")]
+        btc_pending_id: Option<String>,
+        #[clap(
+            long,
+            help = "Near tx hash that created the pending BTC transaction",
+            required_unless_present = "btc_pending_id"
+        )]
+        near_tx_hash: Option<String>,
+        #[clap(long, help = "User Account ID who init the transfer")]
+        user_account: Option<AccountId>,
+        #[command(flatten)]
+        config_cli: CliConfig,
+    },
     #[clap(about = "Submit BTC/Zcash transfer on Near")]
     NearSubmitBtcTransfer {
         #[clap(short, long, help = "UTXO Chain (Bitcoin/Zcash)")]
@@ -1233,6 +1250,7 @@ fn ensure_dry_run_supported(cmd: &OmniConnectorSubCommand, network: Network) {
         | Cmd::NearFinTransfer { .. }
         | Cmd::BindToken { .. }
         | Cmd::NearSignBTCTransaction { .. }
+        | Cmd::NearSignBTCTransactionBatch { .. }
         | Cmd::NearSubmitBtcTransfer { .. }
         | Cmd::NearFinTransferBTC { .. }
         | Cmd::BtcVerifyWithdraw { .. }
@@ -2002,6 +2020,51 @@ pub async fn match_subcommand(cmd: OmniConnectorSubCommand, network: Network) {
                             .expect("Invalid near_tx_hash"),
                         user_account,
                         sign_index,
+                        TransactionOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        OmniConnectorSubCommand::NearSignBTCTransactionBatch {
+            chain,
+            btc_pending_id,
+            near_tx_hash,
+            user_account,
+            config_cli,
+        } => {
+            let chain = chain.into();
+            let connector = omni_connector(network, config_cli);
+            let near_bridge_client = connector.near_bridge_client().unwrap();
+
+            let btc_pending_id = match btc_pending_id {
+                Some(btc_pending_id) => btc_pending_id,
+                None => near_bridge_client
+                    .extract_btc_pending_id(
+                        chain,
+                        CryptoHash::from_str(&near_tx_hash.expect("near_tx_hash is required"))
+                            .expect("Invalid near_tx_hash"),
+                        user_account,
+                    )
+                    .await
+                    .unwrap(),
+            };
+
+            let unsigned_inputs = near_bridge_client
+                .get_btc_pending_info(chain, btc_pending_id.clone())
+                .await
+                .unwrap()
+                .unsigned_inputs();
+            if unsigned_inputs.is_empty() {
+                tracing::info!("All inputs of {btc_pending_id} are already signed");
+            }
+
+            for sign_indexes in unsigned_inputs.chunks(MAX_SIGN_BATCH_INPUTS) {
+                connector
+                    .near_sign_btc_transaction_batch(
+                        chain,
+                        btc_pending_id.clone(),
+                        sign_indexes.to_vec(),
                         TransactionOptions::default(),
                     )
                     .await
