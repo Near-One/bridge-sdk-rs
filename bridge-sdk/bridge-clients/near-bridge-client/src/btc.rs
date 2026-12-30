@@ -11,6 +11,7 @@ use near_rpc_client::{ChangeRequest, ViewRequest};
 use near_sdk::json_types::Base64VecU8;
 use near_sdk::json_types::U128;
 use near_sdk::json_types::U64;
+use omni_types::mpc_types::SignatureResponse;
 use omni_types::ChainKind;
 use omni_types::{BridgeOnTransferMsg, InitTransferMsg, OmniAddress, TransferId};
 use serde_json::{json, Value};
@@ -27,6 +28,8 @@ const CONFIG_CACHE_TTL: Duration = Duration::from_secs(3600);
 const INIT_BTC_TRANSFER_GAS: u64 = 300_000_000_000_000;
 const ACTIVE_UTXO_MANAGEMENT_GAS: u64 = 300_000_000_000_000;
 const SIGN_BTC_TRANSACTION_GAS: u64 = 300_000_000_000_000;
+const SIGN_BTC_TRANSACTION_BATCH_BASE_GAS: u64 = 60_000_000_000_000;
+const SIGN_BTC_TRANSACTION_BATCH_GAS_PER_INPUT: u64 = 30_000_000_000_000;
 const BTC_VERIFY_DEPOSIT_GAS: u64 = 1_000_000_000_000_000;
 const BTC_VERIFY_WITHDRAW_GAS: u64 = 300_000_000_000_000;
 const BTC_CANCEL_WITHDRAW_GAS: u64 = 300_000_000_000_000;
@@ -40,6 +43,7 @@ const SUBMIT_BTC_TRANSFER_GAS: u64 = 300_000_000_000_000;
 const INIT_BTC_TRANSFER_DEPOSIT: u128 = 1;
 const ACTIVE_UTXO_MANAGEMENT_DEPOSIT: u128 = 1;
 const SIGN_BTC_TRANSACTION_DEPOSIT: u128 = 1;
+const SIGN_BTC_TRANSACTION_BATCH_DEPOSIT_PER_INPUT: u128 = 1;
 const BTC_SAFE_VERIFY_DEPOSIT_DEPOSIT: u128 = 1_200_000_000_000_000_000_000;
 const BTC_VERIFY_DEPOSIT_DEPOSIT: u128 = 0;
 const BTC_VERIFY_WITHDRAW_DEPOSIT: u128 = 0;
@@ -50,6 +54,10 @@ const SUBMIT_BTC_TRANSFER_DEPOSIT: u128 = 0;
 pub const MAX_RATIO: u32 = 10000;
 
 pub const UTXO_BATCH_SIZE: u32 = 200;
+
+/// Most inputs one `sign_btc_transaction_batch` call can sign: its prepaid gas
+/// grows with every input and must stay within the 1 PGas transaction limit.
+pub const MAX_SIGN_BATCH_INPUTS: usize = 31;
 
 const VERIFY_WITHDRAW_METHOD: &str = "verify_withdraw_v2";
 // Removed from newer BTC connector contracts, which serve these verifications
@@ -138,7 +146,19 @@ pub struct BTCPendingInfoPartial {
     pub burn_amount: u128,
     pub tx_bytes_with_sign: Option<Vec<u8>>,
     pub vutxos: Vec<VUTXO>,
+    /// One entry per transaction input, in input order; `None` if not signed yet.
+    pub signatures: Vec<Option<SignatureResponse>>,
     pub state: PendingInfoState,
+}
+
+impl BTCPendingInfoPartial {
+    /// Indexes of the inputs that still need a signature, in input order.
+    pub fn unsigned_inputs(&self) -> Vec<u64> {
+        (0..)
+            .zip(&self.signatures)
+            .filter_map(|(index, signature)| signature.is_none().then_some(index))
+            .collect()
+    }
 }
 
 #[serde_as]
@@ -444,6 +464,35 @@ pub fn format_max_gas_fee(gas_fee: u64) -> String {
         .expect("Failed to serialize UTXOChainMsg")
 }
 
+/// Sorts and deduplicates `sign_indexes`, as the connector does, so that gas and
+/// deposit are computed from the number of inputs that are really signed.
+fn normalize_sign_indexes(mut sign_indexes: Vec<u64>) -> Result<Vec<u64>> {
+    sign_indexes.sort_unstable();
+    sign_indexes.dedup();
+
+    if sign_indexes.is_empty() {
+        return Err(BridgeSdkError::InvalidArgument(
+            "sign_indexes is empty".to_string(),
+        ));
+    }
+    if sign_indexes.len() > MAX_SIGN_BATCH_INPUTS {
+        return Err(BridgeSdkError::InvalidArgument(format!(
+            "Cannot sign {} inputs in one batch, the maximum is {MAX_SIGN_BATCH_INPUTS}",
+            sign_indexes.len()
+        )));
+    }
+
+    Ok(sign_indexes)
+}
+
+fn sign_btc_transaction_batch_gas(inputs: usize) -> u64 {
+    SIGN_BTC_TRANSACTION_BATCH_BASE_GAS + SIGN_BTC_TRANSACTION_BATCH_GAS_PER_INPUT * inputs as u64
+}
+
+fn sign_btc_transaction_batch_deposit(inputs: usize) -> u128 {
+    SIGN_BTC_TRANSACTION_BATCH_DEPOSIT_PER_INPUT * inputs as u128
+}
+
 // Mirrors `Config::get_confirmations` from the satoshi-bridge contract: pick the
 // confirmations value at the smallest threshold strictly greater than `amount`,
 // falling back to the value at the largest threshold.
@@ -527,6 +576,79 @@ impl NearBridgeClient {
         sign_index: u64,
         transaction_options: TransactionOptions,
     ) -> Result<CryptoHash> {
+        let btc_pending_id = self
+            .extract_btc_pending_id(chain, near_tx_hash, user_account_id)
+            .await?;
+
+        self.sign_btc_transaction(chain, btc_pending_id, sign_index, transaction_options)
+            .await
+    }
+
+    /// Signs several inputs of a pending BTC transaction in one call to
+    /// `sign_btc_transaction_batch` on the BTC connector contract.
+    ///
+    /// Requires connector version 0.9.11 or newer. Accepts at most
+    /// [`MAX_SIGN_BATCH_INPUTS`] distinct indexes; split larger transactions into
+    /// several calls. [`BTCPendingInfoPartial::unsigned_inputs`] lists the inputs to sign.
+    ///
+    /// The connector skips inputs that are already signed. It fails with "Already
+    /// signed" if no requested input is left to sign, and with "Not pending sign stage"
+    /// if the whole transaction is signed. If some MPC signatures fail, it stores the
+    /// others and the call returns `false`; a retry with the same indexes signs the
+    /// missing ones.
+    ///
+    /// As with the other methods, `Ok` only means that the NEAR transaction was
+    /// executed, not that the call succeeded. Check the final outcome, or
+    /// [`BTCPendingInfoPartial::signatures`].
+    #[tracing::instrument(skip_all, name = "NEAR SIGN BTC TRANSACTION BATCH")]
+    pub async fn sign_btc_transaction_batch(
+        &self,
+        chain: ChainKind,
+        btc_pending_id: String,
+        sign_indexes: Vec<u64>,
+        transaction_options: TransactionOptions,
+    ) -> Result<CryptoHash> {
+        let sign_indexes = normalize_sign_indexes(sign_indexes)?;
+        let endpoint = self.endpoint()?;
+        let btc_connector = self.utxo_chain_connector(chain)?;
+        let tx_hash = near_rpc_client::change_and_wait(
+            endpoint,
+            ChangeRequest {
+                signer: self.signer()?,
+                nonce: transaction_options.nonce,
+                receiver_id: btc_connector,
+                method_name: "sign_btc_transaction_batch".to_string(),
+                args: serde_json::json!({
+                    "btc_pending_sign_id": btc_pending_id,
+                    "sign_indexes": sign_indexes,
+                    "key_version": 0,
+                })
+                .to_string()
+                .into_bytes(),
+                gas: sign_btc_transaction_batch_gas(sign_indexes.len()),
+                deposit: sign_btc_transaction_batch_deposit(sign_indexes.len()),
+            },
+            transaction_options.wait_until,
+            transaction_options.wait_final_outcome_timeout_sec,
+        )
+        .await?;
+
+        tracing::info!(
+            tx_hash = tx_hash.to_string(),
+            inputs = sign_indexes.len(),
+            "Sent sign BTC transaction batch"
+        );
+        Ok(tx_hash)
+    }
+
+    /// Reads the pending BTC transaction ID from the `generate_btc_pending_info`
+    /// event of a NEAR transaction. The transaction signer defaults to the relayer.
+    pub async fn extract_btc_pending_id(
+        &self,
+        chain: ChainKind,
+        near_tx_hash: CryptoHash,
+        user_account_id: Option<AccountId>,
+    ) -> Result<String> {
         let relayer_id = match user_account_id {
             Some(user_account_id) => user_account_id,
             None => self.satoshi_relayer(chain)?,
@@ -542,15 +664,12 @@ impl NearBridgeClient {
             ))?;
 
         let v: Value = serde_json::from_str(json_str)?;
-        let btc_pending_id = v["data"][0]["btc_pending_id"]
+        Ok(v["data"][0]["btc_pending_id"]
             .as_str()
             .ok_or(BridgeSdkError::InvalidLog(
                 "btc_pending id not found".to_string(),
             ))?
-            .to_string();
-
-        self.sign_btc_transaction(chain, btc_pending_id, sign_index, transaction_options)
-            .await
+            .to_string())
     }
 
     /// Sign BTC transfer on Omni Bridge
@@ -2218,6 +2337,99 @@ mod tests {
             matches!(err, BridgeSdkError::BridgeIndexerError(_)),
             "expected BridgeIndexerError, got {err:?}"
         );
+    }
+
+    #[test]
+    fn sign_batch_indexes_are_sorted_and_deduplicated() {
+        assert_eq!(
+            normalize_sign_indexes(vec![3, 0, 3, 1]).unwrap(),
+            vec![0, 1, 3]
+        );
+    }
+
+    #[test]
+    fn sign_batch_rejects_empty_and_oversized_lists() {
+        let max = MAX_SIGN_BATCH_INPUTS as u64;
+        assert!(matches!(
+            normalize_sign_indexes(vec![]),
+            Err(BridgeSdkError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            normalize_sign_indexes((0..=max).collect()),
+            Err(BridgeSdkError::InvalidArgument(_))
+        ));
+
+        // Duplicates do not count towards the limit.
+        let with_duplicate = (0..max).chain([0]).collect();
+        assert_eq!(
+            normalize_sign_indexes(with_duplicate).unwrap().len(),
+            MAX_SIGN_BATCH_INPUTS
+        );
+    }
+
+    #[test]
+    fn sign_batch_gas_and_deposit_scale_with_inputs() {
+        const TGAS: u64 = 1_000_000_000_000;
+        assert_eq!(sign_btc_transaction_batch_gas(1), 90 * TGAS);
+        assert_eq!(
+            sign_btc_transaction_batch_gas(MAX_SIGN_BATCH_INPUTS),
+            990 * TGAS
+        );
+        assert_eq!(sign_btc_transaction_batch_deposit(1), 1);
+        assert_eq!(sign_btc_transaction_batch_deposit(20), 20);
+    }
+
+    #[test]
+    fn pending_info_lists_unsigned_inputs() {
+        let info: BTCPendingInfoPartial = serde_json::from_value(serde_json::json!({
+            "account_id": "relayer.test.near",
+            "btc_pending_id": "id",
+            "transfer_amount": "1000",
+            "actual_received_amount": "900",
+            "withdraw_fee": "50",
+            "gas_fee": "50",
+            "burn_amount": "950",
+            "psbt_hex": "",
+            "vutxos": [],
+            "signatures": [
+                null,
+                {
+                    "big_r": {"affine_point": "02aa"},
+                    "s": {"scalar": "bb"},
+                    "recovery_id": 0,
+                },
+                null,
+            ],
+            "tx_bytes_with_sign": null,
+            "create_time_sec": 0,
+            "last_sign_time_sec": 0,
+            "state": {"WithdrawOriginal": {
+                "stage": "PendingSign",
+                "max_gas_fee": "50",
+                "last_rbf_time_sec": null,
+                "cancel_rbf_reserved": null,
+            }},
+        }))
+        .unwrap();
+
+        assert_eq!(info.unsigned_inputs(), vec![0, 2]);
+        assert_eq!(info.signatures[1].as_ref().unwrap().s.scalar, "bb");
+    }
+
+    #[test]
+    fn signed_btc_transaction_log_accepts_both_encodings() {
+        for data in [
+            serde_json::json!({"tx_id": "id", "tx_bytes": [1, 2, 255]}),
+            serde_json::json!({"tx_id": "id", "tx_bytes_base64": "AQL/"}),
+        ] {
+            let logs: Logs = serde_json::from_value(serde_json::json!({
+                "event": "signed_btc_transaction",
+                "data": [data],
+            }))
+            .unwrap();
+            let entry = logs.data.into_iter().next().unwrap();
+            assert_eq!(entry.tx.into_bytes().unwrap(), vec![1, 2, 255]);
+        }
     }
 
     fn strategy(entries: &[(&str, u8)]) -> HashMap<String, u8> {

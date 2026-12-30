@@ -32,12 +32,12 @@ use evm_bridge_client::{EvmBridgeClient, InitTransferFilter};
 use hypercore_bridge_client::{
     encode_init_transfer_action, encode_transfer_action, format_amount, HyperCoreBridgeClient,
 };
-pub use near_bridge_client::btc::BtcTxType;
 use near_bridge_client::btc::{
     BtcConfirmationContext, BtcRequestRefundArgs, BtcVerifyRefundFinalizeArgs,
     BtcVerifyWithdrawArgs, ChainSpecificData, DepositMsg, FinBtcTransferArgs,
     NearToBtcTransferInfo, TokenReceiverMessage, TxInclusionProof, VUTXO,
 };
+pub use near_bridge_client::btc::{BtcTxType, MAX_SIGN_BATCH_INPUTS};
 use near_bridge_client::dao::{
     DaoActionCall, DaoProposal, DaoProposalKind, FinTransferAsDaoArgs, FIN_TRANSFER_AS_DAO_GAS,
     FIN_TRANSFER_AS_DAO_METHOD,
@@ -687,6 +687,21 @@ impl OmniConnector {
                 sign_index,
                 transaction_options,
             )
+            .await
+    }
+
+    /// Signs up to `MAX_SIGN_BATCH_INPUTS` inputs of a pending BTC transaction in one call.
+    pub async fn near_sign_btc_transaction_batch(
+        &self,
+        chain: ChainKind,
+        btc_pending_id: String,
+        sign_indexes: Vec<u64>,
+        transaction_options: TransactionOptions,
+    ) -> Result<CryptoHash> {
+        let near_bridge_client = self.near_bridge_client()?;
+
+        near_bridge_client
+            .sign_btc_transaction_batch(chain, btc_pending_id, sign_indexes, transaction_options)
             .await
     }
 
